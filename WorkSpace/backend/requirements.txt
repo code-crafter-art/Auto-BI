@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+pymysql
+cryptography
+langgraph
+langchain
+langchain-community
+chromadb
+pandas
+numpy
+python-dotenv
+pydantic
+pydantic-settings
+httpx
