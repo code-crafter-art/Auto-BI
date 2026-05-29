@@ -28,3 +28,6 @@ package-lock.json
 # Logs
 *.log
 *.out.txt
+
+# Data (download separately)
+WorkSpace/data/
