@@ -206,12 +206,15 @@ export default function ChatShell() {
   }
 
   return (
-    <section className="flex flex-col h-[calc(100vh-8rem)] max-w-5xl mx-auto w-full bg-white shadow-xl rounded-xl overflow-hidden border border-gray-200">
+    <section className="flex flex-col h-[calc(100vh-8rem)] max-w-5xl mx-auto w-full bg-white/80 backdrop-blur-xl shadow-xl shadow-slate-200/50 rounded-xl overflow-hidden border border-slate-200/60">
       {/* Header bar */}
-      <div className="border-b border-gray-200 bg-white/95 px-4 py-3 sm:px-6 flex items-center justify-between gap-4">
+      <div className="border-b border-slate-200/60 bg-white/70 backdrop-blur-md px-4 py-3 sm:px-6 flex items-center justify-between gap-4">
         <div>
-          <h2 className="text-sm font-semibold text-gray-900">分析工作台</h2>
-          <p className="text-xs text-gray-500">自然语言提问、自动生成 SQL、图表与业务洞察。</p>
+          <h2 className="text-sm font-semibold text-slate-800 flex items-center gap-2">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-blue-600"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+            分析工作台
+          </h2>
+          <p className="text-xs text-slate-400 ml-6">自然语言提问 · 自动生成 SQL · 图表与业务洞察</p>
         </div>
 
         <div className="flex items-center gap-2">
@@ -219,7 +222,7 @@ export default function ChatShell() {
           <select
             value={llmProvider}
             onChange={(e) => handleProviderChange(e.target.value)}
-            className="text-xs rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-gray-600 focus:outline-none focus:ring-1 focus:ring-blue-400 max-w-[140px]"
+            className="text-xs rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-400/50 max-w-[140px] transition-all hover:border-slate-300"
             title="API 提供商"
           >
             {Object.entries(llmProviders).map(([key, p]) => (
@@ -231,7 +234,7 @@ export default function ChatShell() {
           <select
             value={chartPref}
             onChange={(e) => setChartPref(e.target.value)}
-            className="text-xs rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-gray-600 focus:outline-none focus:ring-1 focus:ring-blue-400"
+            className="text-xs rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-400/50 transition-all hover:border-slate-300"
             title="图表偏好"
           >
             <option value="auto">自动图表</option>
@@ -243,10 +246,10 @@ export default function ChatShell() {
           {/* 流式开关 */}
           <button
             onClick={() => setUseStreaming(!useStreaming)}
-            className={`text-xs px-2.5 py-1.5 rounded-lg border transition-colors ${
+            className={`text-xs px-2.5 py-1.5 rounded-lg border transition-all ${
               useStreaming
-                ? "bg-blue-50 border-blue-200 text-blue-600"
-                : "bg-gray-50 border-gray-200 text-gray-400"
+                ? "bg-blue-50 border-blue-200 text-blue-600 shadow-sm"
+                : "bg-slate-50 border-slate-200 text-slate-400 hover:text-slate-500"
             }`}
             title="流式输出"
           >
@@ -256,7 +259,7 @@ export default function ChatShell() {
           {/* 后端状态 */}
           <div
             className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium ${
-              health ? "bg-emerald-50 text-emerald-700" : healthError ? "bg-red-50 text-red-700" : "bg-slate-100 text-slate-600"
+              health ? "bg-emerald-50 text-emerald-700 border border-emerald-200/50" : healthError ? "bg-red-50 text-red-700 border border-red-200/50" : "bg-slate-100 text-slate-600 border border-slate-200/50"
             }`}
             title={healthError ?? undefined}
           >

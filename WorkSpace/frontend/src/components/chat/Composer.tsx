@@ -12,9 +12,24 @@ interface ComposerProps {
 
 export default function Composer({ query, loading, onChange, onSubmit, onCancel }: ComposerProps) {
   return (
-    <div className="border-t border-gray-200 bg-white p-4">
+    <div className="border-t border-slate-200/60 bg-white/70 backdrop-blur-md px-4 py-4">
       <div className="max-w-4xl mx-auto w-full">
-        <div className="flex space-x-3 items-end bg-gray-50 p-2 border border-gray-300 rounded-3xl overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/50 focus-within:border-blue-500 transition-all">
+        {/* Mode Selector */}
+        <div className="flex gap-2 mb-3">
+            <button 
+                onClick={() => onChange(query + " [模式：深度分析]")}
+                className="text-[11px] px-2.5 py-1 rounded-full bg-blue-50 text-blue-600 border border-blue-100 hover:bg-blue-100 transition-colors font-medium cursor-pointer"
+            >
+                📊 深度分析
+            </button>
+            <button 
+                onClick={() => onChange(query + " [模式：整合修改表格]")}
+                className="text-[11px] px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-600 border border-emerald-100 hover:bg-emerald-100 transition-colors font-medium cursor-pointer"
+            >
+                🛠️ 整合修改表格
+            </button>
+        </div>
+        <div className="flex space-x-3 items-end bg-slate-50/90 p-1.5 border border-slate-200/80 rounded-2xl overflow-hidden focus-within:ring-2 focus-within:ring-blue-400/40 focus-within:border-blue-300/60 transition-all shadow-sm hover:shadow-md">
           <textarea
             rows={1}
             value={query}
@@ -26,15 +41,15 @@ export default function Composer({ query, loading, onChange, onSubmit, onCancel 
               }
             }}
             placeholder="呼唤您的专属智能数据分析师..."
-            className="flex-1 max-h-32 min-h-[44px] bg-transparent outline-none resize-none text-[15px] px-3 py-2.5 text-gray-800 placeholder-gray-400"
+            className="flex-1 max-h-32 min-h-[44px] bg-transparent outline-none resize-none text-[15px] px-4 py-2.5 text-slate-800 placeholder-slate-400"
           />
           <button
             type="button"
             onClick={loading ? onCancel : onSubmit}
-            className={`p-3 rounded-full focus:outline-none focus:ring-2 focus:ring-offset-2 transition-colors self-end mb-0.5 shadow-sm ${
+            className={`p-3 rounded-xl focus:outline-none focus:ring-2 focus:ring-offset-2 transition-all self-end mb-0.5 shadow-sm ${
               loading
-                ? "bg-red-500 text-white hover:bg-red-600 focus:ring-red-400"
-                : "bg-blue-600 text-white hover:bg-blue-700 focus:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                ? "bg-red-500 text-white hover:bg-red-600 focus:ring-red-400 hover:shadow-md"
+                : "bg-gradient-to-r from-blue-600 to-indigo-600 text-white hover:from-blue-700 hover:to-indigo-700 focus:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed hover:shadow-md hover:-translate-y-0.5 active:translate-y-0"
             }`}
             disabled={!loading && !query.trim()}
             title={loading ? "取消" : "发送"}
@@ -42,8 +57,8 @@ export default function Composer({ query, loading, onChange, onSubmit, onCancel 
             {loading ? <Square className="w-5 h-5" /> : <Send className="w-5 h-5" />}
           </button>
         </div>
-        <p className="text-center text-xs text-gray-400 mt-3">
-          Auto-BI 基于 LangGraph + LLM，生成的业务内容可能有误，仅供参考。
+        <p className="text-center text-xs text-slate-400 mt-3">
+          Auto-BI 基于 LangGraph + LLM 生成，业务内容仅供参考
         </p>
       </div>
     </div>

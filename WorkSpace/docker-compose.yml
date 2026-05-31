@@ -22,7 +22,7 @@ services:
     ports:
       - "3306:3306"
     environment:
-      - MYSQL_ROOT_PASSWORD=root
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-your_db_password_here}
       - MYSQL_DATABASE=auto_bi_db
       - TZ=Asia/Shanghai
     volumes:

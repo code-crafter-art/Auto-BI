@@ -12,12 +12,14 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from database import init_db
 from agents.graph import app_graph
 from agents.llm_setup import configure_llm, get_effective_config
 from services.data_profiler import data_profiler as profiler
+from services.code_sandbox import start_cleanup_thread
 
 # ============ 日志 ============
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -27,6 +29,7 @@ logger = logging.getLogger(__name__)
 NODE_STATUS_MAP = {
     "router_node":    "🔍 正在分析查询意图...",
     "rag_node":       "📚 正在检索业务指标字典...",
+    "web_search_node": "🌐 正在联网搜集资料...",
     "text2sql_node":  "✍️ AI 正在生成 SQL 查询...",
     "validator_node": "🔎 AI 正在验证 SQL 正确性...",
     "executor_node":  "⚡ 正在数据库执行查询...",
@@ -76,16 +79,20 @@ class HealthStatus(BaseModel):
 # ============ FastAPI 应用 ============
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """启动时：初始化数据库 + 数据画像"""
+    """启动时：初始化数据库 + 数据画像 + 加载样本数据"""
     logger.info("🚀 Auto-BI 后端启动中...")
     init_db()
     profiler.profile()
+
+    # 启动后台清理（每2分钟检查过期用户目录，5分钟无活动即清理）
+    start_cleanup_thread(interval=120.0)
     logger.info(f"✅ 数据画像就绪")
     yield
     logger.info("🛑 Auto-BI 后端关闭中...")
 
 
 from routers import auth
+from routers import omni_data
 
 app = FastAPI(
     title="Auto-BI 智能业务数据分析工作站",
@@ -95,6 +102,13 @@ app = FastAPI(
 )
 
 app.include_router(auth.router)
+app.include_router(omni_data.router)
+
+# 提供静态文件（头像等）
+import os
+static_dir = os.path.join(os.path.dirname(__file__), "static")
+os.makedirs(os.path.join(static_dir, "avatars"), exist_ok=True)
+app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 app.add_middleware(
     CORSMiddleware,
@@ -116,7 +130,7 @@ AVAILABLE_PROVIDERS = {
     "siliconflow": {
         "name": "SiliconFlow (硅基流动)",
         "base_url": "https://api.siliconflow.cn/v1",
-        "default_model": "Qwen/Qwen2.5-72B-Instruct",
+        "default_model": "deepseek-ai/DeepSeek-V4-Flash",
     },
     "zhipu": {
         "name": "Zhipu AI (智谱·免费)",

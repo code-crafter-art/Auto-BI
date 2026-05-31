@@ -8,10 +8,13 @@ class AgentState(TypedDict):
     query: str
 
     # Router 节点输出
-    intent: Optional[str]              # 意图标签 (data_analysis / chit_chat / re_chart / follow_up / schema_query)
+    intent: Optional[str]              # 意图标签 (data_analysis / chit_chat / re_chart / follow_up / schema_query / web_research)
 
     # RAG 节点输出
     rag_context: Optional[str]
+
+    # Web Search 节点输出
+    web_context: Optional[str]         # 联网搜索结果
 
     # Text2SQL 节点输出
     sql_query: Optional[str]

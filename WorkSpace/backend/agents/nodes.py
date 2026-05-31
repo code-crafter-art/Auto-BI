@@ -6,6 +6,7 @@ from sqlalchemy import text
 from agents.state import AgentState
 from agents.llm_setup import get_llm
 from services.rag_service import rag_service
+from services.web_search import web_search
 from services.data_profiler import data_profiler
 from database import engine
 
@@ -34,6 +35,7 @@ def router_node(state: AgentState) -> dict:
 - follow_up: 用户指的是之前问过的内容，如"刚才那个"、"上表"、"按州排序"、"把上张图"等延续性表达
 - chit_chat: 纯闲聊、打招呼、问候，不涉及任何数据分析
 - schema_query: 询问数据库有什么表、有什么字段、数据结构等
+- web_research: 用户询问实时信息、新闻、外部数据、行业动态、最新趋势等需要联网获取的内容
 
 注意：如果用户提到了"数据库"、"表"、"字段"、"结构"等词但意图是查询数据，应归类为 data_analysis 而非 schema_query。""")
 
@@ -42,7 +44,7 @@ def router_node(state: AgentState) -> dict:
     intent = resp.content.strip().lower()
 
     # 兜底: 未能识别的都按 data_analysis
-    valid_intents = {"data_analysis", "chit_chat", "re_chart", "follow_up", "schema_query"}
+    valid_intents = {"data_analysis", "chit_chat", "re_chart", "follow_up", "schema_query", "web_research"}
     if intent not in valid_intents:
         intent = "data_analysis"
 
@@ -100,7 +102,26 @@ def rag_node(state: AgentState) -> dict:
 
 
 # ─────────────────────────────────────────────
-# 3. Text2SQL Node — SQL 生成
+# 3. Web Search Node — 联网资料搜集
+# ─────────────────────────────────────────────
+def web_search_node(state: AgentState) -> dict:
+    """通过 DuckDuckGo 搜索互联网，为下游节点提供实时信息"""
+    query = state["query"]
+    logger.info(f"  [WebSearch] 正在搜索: \"{query[:60]}...\"")
+
+    context = web_search(query, max_results=5)
+
+    if context:
+        logger.info(f"  [WebSearch] ✅ 获取到搜索结果 ({len(context)} 字符)")
+        return {"web_context": context}
+
+    # 搜索无结果 → 降级为普通数据分析，避免 Text2SQL 生成无效 SQL
+    logger.info(f"  [WebSearch] ⚠️ 未获取到搜索结果，降级为 data_analysis")
+    return {"web_context": "", "intent": "data_analysis"}
+
+
+# ─────────────────────────────────────────────
+# 4. Text2SQL Node — SQL 生成
 # ─────────────────────────────────────────────
 def _format_history(history: list) -> str:
     """格式化历史对话记录"""
@@ -178,6 +199,8 @@ def text2sql_node(state: AgentState) -> dict:
 - olist_order_items → olist_products: ON oi.product_id = p.product_id
 
 {state.get('rag_context', '')}
+
+{state.get('web_context', '')}
 
 {error_prompt}
 
@@ -318,7 +341,12 @@ def analyst_node(state: AgentState) -> dict:
       "legend": {{}}
     }}
   ],
-  "insights": "2-3 句深度业务结论，含具体数据支撑和可执行建议"
+  "insights": "输出格式化的业务分析报告，严禁展示 Python 代码或『## Python 代码』字样。结构应包含：
+## 数据分析结果与业务洞察
+### 1. 数据概览 (核心指标、数据质量)
+### 2. 核心维度分析 (根据数据内容选择 2-3 个核心业务维度进行深入拆解)
+### 3. 趋势与规律分析 (发现数据中的规律或异常)
+### 4. 业务洞察 (提供业务行动建议与下一步探索方向)"
 }}
 
 **关键规则：**

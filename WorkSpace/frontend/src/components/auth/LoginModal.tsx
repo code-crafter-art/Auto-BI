@@ -40,7 +40,23 @@ export default function LoginModal({ isOpen, onClose }: LoginModalProps) {
       }
 
       if (isLogin) {
-        login(data.access_token, username);
+        // 获取完整的用户信息
+        const meRes = await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { 'Authorization': `Bearer ${data.access_token}` }
+        });
+        const userData = await meRes.json();
+        login(data.access_token, {
+          id: userData.id,
+          username: userData.username,
+          nickname: userData.nickname,
+          email: userData.email || null,
+          phone: userData.phone || null,
+          avatar_url: userData.avatar_url,
+          bio: userData.bio || null,
+          role: userData.role || 'user',
+          is_active: userData.is_active !== false,
+          created_at: userData.created_at || '',
+        });
         onClose();
       } else {
         setIsLogin(true);

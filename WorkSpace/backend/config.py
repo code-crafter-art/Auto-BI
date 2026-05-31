@@ -11,13 +11,13 @@ class Settings(BaseSettings):
     DB_HOST: str = "127.0.0.1"
     DB_PORT: int = 3306
     DB_USER: str = "root"
-    DB_PASSWORD: str = "root"
-    DB_NAME: str = "auto_bi_db"
+    DB_PASSWORD: str = "your_db_password_here"
+    DB_NAME: str = "auto_bi_dev"
 
     # 大模型配置
-    LLM_API_KEY: str = "your_api_key_here"
-    LLM_BASE_URL: str = "https://api.openai.com/v1"
-    LLM_MODEL_NAME: str = "gpt-3.5-turbo"
+    LLM_API_KEY: str = "your_llm_api_key_here"
+    LLM_BASE_URL: str = "https://api.siliconflow.cn/v1"
+    LLM_MODEL_NAME: str = "deepseek-ai/DeepSeek-V4-Flash"
 
     @property
     def database_url(self) -> str:

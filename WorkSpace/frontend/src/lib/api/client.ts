@@ -9,6 +9,41 @@ const apiClient = axios.create({
   timeout: 120000,
 });
 
+// 自动为所有请求附加 JWT 认证头（从 localStorage 读取）
+function getAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem("autobi_token");
+}
+
+apiClient.interceptors.request.use((config) => {
+  const token = getAuthToken();
+  if (token && config.headers) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
+
+// 统一处理后端错误：自定义异常处理用 message，标准错误用 detail
+apiClient.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error.response?.data) {
+      error.message = error.response.data.message || error.response.data.detail || error.message;
+    }
+    // Token 过期/无效 → 清除本地存储并跳转到登录
+    if (error.response?.status === 401 && typeof window !== "undefined") {
+      const msg = (error.response.data?.detail || "").toLowerCase();
+      if (msg.includes("token")) {
+        localStorage.removeItem("autobi_token");
+        localStorage.removeItem("autobi_user");
+        // 触发自定义事件，AuthContext 监听后更新状态
+        window.dispatchEvent(new CustomEvent("auth:expired"));
+      }
+    }
+    return Promise.reject(error);
+  }
+);
+
 export async function analyze(request: AnalyzeRequest) {
   const response = await apiClient.post<AnalyzeResponse>("/api/analyze", {
     query: request.query,
@@ -111,4 +146,73 @@ export async function updateLLMProvider(provider: string, customConfig?: {
     ...(customConfig || {}),
   });
   return response.data;
+}
+
+// ──────────── Profile API ────────────
+
+export async function getProfile() {
+  const response = await apiClient.get("/api/auth/me");
+  return response.data;
+}
+
+export async function updateProfile(body: { nickname?: string; username?: string }) {
+  const response = await apiClient.put("/api/auth/me/profile", body);
+  return response.data;
+}
+
+export async function changePassword(currentPassword: string, newPassword: string) {
+  const response = await apiClient.put("/api/auth/me/password", {
+    current_password: currentPassword,
+    new_password: newPassword,
+  });
+  return response.data;
+}
+
+export async function uploadAvatar(file: File) {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await apiClient.post("/api/auth/me/avatar", formData);
+  return response.data;
+}
+
+// ──────────── OmniData Agent API ────────────
+
+export async function omniUploadFile(file: File, providedToken?: string) {
+  const formData = new FormData();
+  formData.append("file", file);
+  const headers: Record<string, string> = {};
+  const token = providedToken || getAuthToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await apiClient.post("/api/omni/upload", formData, { headers });
+  return response.data;
+}
+
+export async function omniListFiles() {
+  const response = await apiClient.get("/api/omni/files");
+  return response.data;
+}
+
+export async function omniDeleteFile(filename: string) {
+  const response = await apiClient.delete(`/api/omni/files/${encodeURIComponent(filename)}`);
+  return response.data;
+}
+
+export async function omniPreviewFile(filename: string) {
+  const response = await apiClient.get(`/api/omni/preview/${encodeURIComponent(filename)}`);
+  return response.data;
+}
+
+export async function omniExecuteCode(code: string, timeout = 60) {
+  const response = await apiClient.post("/api/omni/execute", { code, timeout });
+  return response.data;
+}
+
+export async function omniListGenerated() {
+  const response = await apiClient.get("/api/omni/generated");
+  return response.data;
+}
+
+export function omniGeneratedFileUrl(filename: string) {
+  const base = getApiBaseUrl() || "";
+  return `${base}/api/omni/generated/${encodeURIComponent(filename)}`;
 }

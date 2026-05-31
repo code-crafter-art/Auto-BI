@@ -3,7 +3,7 @@ import logging
 
 from agents.state import AgentState
 from agents.nodes import (
-    router_node, rag_node, text2sql_node, validator_node,
+    router_node, rag_node, web_search_node, text2sql_node, validator_node,
     executor_node, analyst_node,
 )
 
@@ -20,6 +20,7 @@ def route_after_router(state: AgentState) -> str:
     - re_chart      → 跳转到 Analyst（复用已有数据）
     - follow_up     → 跳过 RAG，直入 Text2SQL
     - schema_query  → schema_node
+    - web_research  → 先联网搜索，再走 RAG
     - data_analysis → 正常走 RAG 节点
     """
     intent = state.get("intent", "data_analysis")
@@ -31,6 +32,8 @@ def route_after_router(state: AgentState) -> str:
         return "text2sql_node"
     elif intent == "schema_query":
         return "schema_node"
+    elif intent == "web_research":
+        return "web_search_node"
     return "rag_node"
 
 
@@ -81,6 +84,7 @@ def compile_graph():
     # 注册节点
     workflow.add_node("router_node", router_node)
     workflow.add_node("rag_node", rag_node)
+    workflow.add_node("web_search_node", web_search_node)
     workflow.add_node("text2sql_node", text2sql_node)
     workflow.add_node("validator_node", validator_node)
     workflow.add_node("executor_node", executor_node)
@@ -96,6 +100,7 @@ def compile_graph():
         route_after_router,
         {
             "rag_node": "rag_node",
+            "web_search_node": "web_search_node",
             "text2sql_node": "text2sql_node",
             "analyst_node": "analyst_node",
             "schema_node": "schema_node",
@@ -104,6 +109,7 @@ def compile_graph():
     )
 
     # 标准链路
+    workflow.add_edge("web_search_node", "rag_node")
     workflow.add_edge("rag_node", "text2sql_node")
     workflow.add_edge("text2sql_node", "validator_node")
 

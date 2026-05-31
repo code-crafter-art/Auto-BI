@@ -9,7 +9,13 @@ langchain-community
 chromadb
 pandas
 numpy
+matplotlib
+seaborn
 python-dotenv
 pydantic
 pydantic-settings
 httpx
+langchain-openai
+python-multipart
+pyjwt
+bcrypt
