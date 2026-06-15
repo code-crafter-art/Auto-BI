@@ -194,20 +194,29 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
           <div className="p-6 space-y-5">
             {/* Avatar */}
             <div className="flex flex-col items-center gap-3">
-              <div className="relative group cursor-pointer" onClick={() => fileInputRef.current?.click()}>
-                <div className="w-24 h-24 rounded-full overflow-hidden ring-4 ring-slate-100 shadow-md">
+              <button
+                type="button"
+                className="relative group cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c3aed] focus-visible:ring-offset-2"
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="更换头像"
+              >
+                <span className="block w-24 h-24 rounded-full overflow-hidden ring-4 ring-slate-100 shadow-md">
                   {avatarSrc ? (
-                    <img src={avatarSrc} alt="avatar" className="w-full h-full object-cover" />
+                    <span
+                      aria-hidden="true"
+                      className="block h-full w-full bg-cover bg-center"
+                      style={{ backgroundImage: `url(${JSON.stringify(avatarSrc)})` }}
+                    />
                   ) : (
-                    <div className="w-full h-full bg-gradient-to-br from-[#7c3aed] to-[#a855f7] flex items-center justify-center text-white text-3xl font-bold">
+                    <span className="flex h-full w-full items-center justify-center bg-[#7c3aed] text-3xl font-bold text-white">
                       {user.username[0].toUpperCase()}
-                    </div>
+                    </span>
                   )}
-                </div>
-                <div className="absolute inset-0 rounded-full bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                </span>
+                <span className="absolute inset-0 rounded-full bg-black/40 flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
                   <Camera size={22} className="text-white" />
-                </div>
-              </div>
+                </span>
+              </button>
               <input
                 ref={fileInputRef}
                 type="file"

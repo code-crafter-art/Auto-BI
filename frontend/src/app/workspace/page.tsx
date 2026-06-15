@@ -1,17 +1,70 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { Eye, FileText, X } from 'lucide-react';
 import PipelinePanel from '@/components/omni/PipelinePanel';
 import WorkspacePanel from '@/components/omni/WorkspacePanel';
 import InspectorPanel from '@/components/omni/InspectorPanel';
 import GeneratedResultsPanel from '@/components/omni/GeneratedResultsPanel';
+import HistoryDialog from '@/components/chat/HistoryDialog';
 import { useAuth } from '@/lib/contexts/AuthContext';
-import { omniExecuteCode, omniListFiles, omniListGenerated, omniPreviewFile } from '@/lib/api/client';
-import type { ChatMessage, GenFile, OmniArtifactRef, OmniFile, OmniTaskOptions, PreviewData, StageId, StageStatus, TechDetails } from '@/components/omni/types';
+import { getChatSession, omniExecuteCode, omniListFiles, omniListGenerated, omniPreviewFile } from '@/lib/api/client';
+import type { ChatImageRef, ChatMessage, GenFile, OmniArtifactRef, OmniFile, OmniTaskOptions, PreviewData, StageId, StageStatus, TechDetails } from '@/components/omni/types';
+import type { ChatHistoryMessage } from '@/lib/api/types';
 
 type StageStatusMap = Record<StageId, StageStatus>;
+type PanelSizes = { left: number; center: number; right: number };
+type WorkspaceLoadErrors = { files?: string; generated?: string };
+
+const DEFAULT_PANEL_SIZES: PanelSizes = { left: 18, center: 57, right: 25 };
+const PANEL_SIZES_STORAGE_KEY = 'autobi_workspace_panel_sizes';
 
 const idleStages = (): StageStatusMap => ({ understand: 'idle', execute: 'idle', report: 'idle' });
+
+function parseStoredPanelSizes(value: string | null): PanelSizes | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as Partial<PanelSizes>;
+    const { left, center, right } = parsed;
+    if (
+      typeof left !== 'number' ||
+      typeof center !== 'number' ||
+      typeof right !== 'number' ||
+      left < 10 || left > 40 ||
+      center < 30 || center > 70 ||
+      right < 10 || right > 60 ||
+      Math.abs(left + center + right - 100) > 1
+    ) {
+      return null;
+    }
+    return { left, center, right };
+  } catch {
+    return null;
+  }
+}
+
+function readStoredPanelSizes(): PanelSizes | null {
+  try {
+    return parseStoredPanelSizes(localStorage.getItem(PANEL_SIZES_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPanelSizes(sizes: PanelSizes) {
+  try {
+    localStorage.setItem(PANEL_SIZES_STORAGE_KEY, JSON.stringify(sizes));
+  } catch {
+    // Storage may be unavailable in private mode or full quota; the workspace should still run.
+  }
+}
+
+function getWorkspaceLoadError(area: 'files' | 'generated') {
+  return area === 'files'
+    ? '无法加载数据文件，请检查后端服务或稍后重试'
+    : '无法加载生成结果，请检查后端服务或稍后重试';
+}
 
 function toArtifacts(files?: string[] | GenFile[]): OmniArtifactRef[] {
   if (!files || !Array.isArray(files)) return [];
@@ -31,7 +84,22 @@ function toArtifacts(files?: string[] | GenFile[]): OmniArtifactRef[] {
   });
 }
 
+function historyMessageToWorkspaceMessage(message: ChatHistoryMessage): ChatMessage {
+  const artifacts = toArtifacts(
+    Array.from(new Set((message.content || '').match(/[\w.()\-一-鿿 ]+\.(?:csv|xlsx?|json|md|txt|png|jpe?g|webp)/gi) || [])),
+  );
+  return {
+    id: `history-${message.id}`,
+    role: message.role,
+    type: message.is_error ? 'error' : 'text',
+    content: message.content || message.insights || '',
+    status: message.is_error ? 'error' : 'done',
+    artifacts: artifacts.length ? artifacts : undefined,
+  };
+}
+
 export default function OmniPage() {
+  const router = useRouter();
   const { user, isInitialized, token } = useAuth();
   const authHeaders = useCallback((): Record<string, string> => {
     if (!token) return {};
@@ -39,29 +107,36 @@ export default function OmniPage() {
   }, [token]);
   const containerRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
-  const selectionTouchedRef = useRef(false);
 
   const [files, setFiles] = useState<OmniFile[]>([]);
   const [generatedFiles, setGeneratedFiles] = useState<GenFile[]>([]);
+  const [workspaceLoadErrors, setWorkspaceLoadErrors] = useState<WorkspaceLoadErrors>({});
   const [selectedFile, setSelectedFile] = useState<{ filename: string } | null>(null);
   const [preview, setPreview] = useState<PreviewData | null>(null);
   const [executableCode, setExecutableCode] = useState('');
   const [techDetails, setTechDetails] = useState<TechDetails>({});
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [streamingStatus, setStreamingStatus] = useState('');
   const [stageStatuses, setStageStatuses] = useState<StageStatusMap>(idleStages);
   const [selectedFilenames, setSelectedFilenames] = useState<string[]>([]);
-  const [sizes, setSizes] = useState({ left: 18, center: 57, right: 25 });
+  const [sizes, setSizes] = useState<PanelSizes>(DEFAULT_PANEL_SIZES);
+  const [panelSizesReady, setPanelSizesReady] = useState(false);
   const [dragging, setDragging] = useState<string | null>(null);
+  const [mobileResultsOpen, setMobileResultsOpen] = useState(false);
+  const [mobileResultsView, setMobileResultsView] = useState<'preview' | 'generated'>('preview');
 
   const loadGenerated = useCallback(async () => {
     try {
       const data = await omniListGenerated();
       setGeneratedFiles(data.files || []);
+      setWorkspaceLoadErrors((prev) => ({ ...prev, generated: undefined }));
     } catch (error) {
       console.error('Failed to load generated files:', error);
+      setWorkspaceLoadErrors((prev) => ({ ...prev, generated: getWorkspaceLoadError('generated') }));
     }
   }, []);
 
@@ -71,36 +146,63 @@ export default function OmniPage() {
       const nextFiles: OmniFile[] = data.files || [];
       const availableNames = nextFiles.map((f) => f.filename);
       setFiles(nextFiles);
-      setSelectedFilenames((prev) => {
-        const retained = prev.filter((filename) => availableNames.includes(filename));
-        if (selectionTouchedRef.current) return retained;
-        return retained.length > 0 ? retained : availableNames;
-      });
+      setSelectedFilenames((prev) => prev.filter((filename) => availableNames.includes(filename)));
+      setWorkspaceLoadErrors((prev) => ({ ...prev, files: undefined }));
     } catch (error) {
       console.error('Failed to load files:', error);
+      setWorkspaceLoadErrors((prev) => ({ ...prev, files: getWorkspaceLoadError('files') }));
     }
   }, []);
 
   useEffect(() => {
     if (!isInitialized) return;
     if (!user) {
-      if (typeof window !== 'undefined') {
-        window.location.href = '/';
-      }
+      router.replace('/');
       return;
     }
-    const timer = window.setTimeout(() => {
-      loadFiles();
-      loadGenerated();
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [isInitialized, user, loadFiles, loadGenerated]);
+    queueMicrotask(() => {
+      void Promise.all([loadFiles(), loadGenerated()]);
+    });
+  }, [isInitialized, user, loadFiles, loadGenerated, router]);
 
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      const storedSizes = readStoredPanelSizes();
+      if (storedSizes) setSizes(storedSizes);
+      setPanelSizesReady(true);
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!panelSizesReady) return;
+    writeStoredPanelSizes(sizes);
+  }, [panelSizesReady, sizes]);
+
+  useEffect(() => {
+    if (!mobileResultsOpen) return;
+
+    const previousOverflow = document.body.style.overflow;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMobileResultsOpen(false);
+    };
+
+    document.body.style.overflow = 'hidden';
+    document.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [mobileResultsOpen]);
 
   const handleWorkspaceSelectFile = useCallback((file: OmniFile, previewData: PreviewData) => {
     setSelectedFile({ filename: file.filename });
@@ -118,7 +220,6 @@ export default function OmniPage() {
   }, []);
 
   const handleToggleTaskFile = useCallback((filename: string) => {
-    selectionTouchedRef.current = true;
     setSelectedFilenames((prev) => (
       prev.includes(filename)
         ? prev.filter((item) => item !== filename)
@@ -126,23 +227,29 @@ export default function OmniPage() {
     ));
   }, []);
 
-  const handleUploadedFileSelected = useCallback((filename: string) => {
-    selectionTouchedRef.current = true;
-    setSelectedFilenames((prev) => (prev.includes(filename) ? prev : [...prev, filename]));
+  const handleUploadedFilesSelected = useCallback((uploadedFiles: OmniFile[]) => {
+    if (uploadedFiles.length === 0) return;
+    setFiles((prev) => {
+      const next = new Map(prev.map((file) => [file.filename, file]));
+      uploadedFiles.forEach((file) => next.set(file.filename, file));
+      return Array.from(next.values());
+    });
+    setSelectedFilenames((prev) => {
+      const next = new Set(prev);
+      uploadedFiles.forEach((file) => next.add(file.filename));
+      return Array.from(next);
+    });
   }, []);
 
   const handleClearTaskFiles = useCallback(() => {
-    selectionTouchedRef.current = true;
     setSelectedFilenames([]);
   }, []);
 
   const handleSelectAllTaskFiles = useCallback(() => {
-    selectionTouchedRef.current = true;
     setSelectedFilenames(files.map((file) => file.filename));
   }, [files]);
 
   const handleInvertTaskFiles = useCallback(() => {
-    selectionTouchedRef.current = true;
     setSelectedFilenames((prev) => {
       const selected = new Set(prev);
       return files.map((file) => file.filename).filter((filename) => !selected.has(filename));
@@ -158,7 +265,7 @@ export default function OmniPage() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    const taskFiles = selectedFilenames.filter((filename) => files.some((file) => file.filename === filename));
+    const taskFiles = Array.from(new Set(selectedFilenames)).filter(Boolean);
     const requestId = `omni-${Date.now()}`;
     const assistantId = `${requestId}-assistant`;
     const userMessage: ChatMessage = {
@@ -192,6 +299,7 @@ export default function OmniPage() {
           files: taskFiles,
           mode: options.mode,
           output_type: options.outputType,
+          session_id: currentSessionId,
         }),
         signal: controller.signal,
       });
@@ -204,6 +312,7 @@ export default function OmniPage() {
       let fullContent = '';
       let executedCode = '';
       let lastArtifacts: OmniArtifactRef[] = [];
+      let chartImages: ChatImageRef[] = [];
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -221,6 +330,9 @@ export default function OmniPage() {
           if (!line.startsWith('data: ')) continue;
           try {
             const data = JSON.parse(line.slice(6));
+            if (typeof data.session_id === 'string' && data.session_id) {
+              setCurrentSessionId(data.session_id);
+            }
 
             if (data.type === 'status') {
               setStreamingStatus(data.message || '');
@@ -280,20 +392,22 @@ export default function OmniPage() {
                 }
               }
               if (data.plots && Array.isArray(data.plots)) {
-                data.plots.forEach((b64: string, idx: number) => {
-                  if (b64) {
-                    setMessages((prev) => [
-                      ...prev,
-                      {
-                        id: `plot-${Date.now()}-${idx}`,
-                        role: 'assistant',
-                        type: 'image',
-                        content: '分析图表',
-                        imageData: `data:image/png;base64,${b64}`,
-                      },
-                    ]);
-                  }
-                });
+                const imageArtifacts = lastArtifacts.filter((artifact) => artifact.kind === 'image');
+                const nextImages = data.plots
+                  .map((b64: string, idx: number): ChatImageRef | null => {
+                    if (!b64) return null;
+                    const artifact = imageArtifacts[idx];
+                    return {
+                      src: `data:image/png;base64,${b64}`,
+                      title: artifact?.filename ? `图 ${idx + 1}：${artifact.filename}` : `图 ${idx + 1}：分析图表`,
+                      filename: artifact?.filename,
+                    };
+                  })
+                  .filter((item: ChatImageRef | null): item is ChatImageRef => item !== null);
+                if (nextImages.length > 0) {
+                  chartImages = nextImages;
+                  updateAssistantMessage(assistantId, { chartImages });
+                }
               }
             }
 
@@ -387,6 +501,20 @@ export default function OmniPage() {
         execute: data.success ? 'done' : 'error',
       }));
       setStreamingStatus(data.success ? 'Code executed' : 'Code execution failed');
+      const imageArtifacts = artifacts.filter((artifact) => artifact.kind === 'image');
+      const chartImages = Array.isArray(data.plots)
+        ? data.plots
+            .map((b64: string, idx: number): ChatImageRef | null => {
+              if (!b64) return null;
+              const artifact = imageArtifacts[idx];
+              return {
+                src: `data:image/png;base64,${b64}`,
+                title: artifact?.filename ? `图 ${idx + 1}：${artifact.filename}` : `图 ${idx + 1}：手动运行图表`,
+                filename: artifact?.filename,
+              };
+            })
+            .filter((item: ChatImageRef | null): item is ChatImageRef => item !== null)
+        : [];
       setMessages((prev) => [
         ...prev,
         {
@@ -398,24 +526,9 @@ export default function OmniPage() {
             : `❌ 手动运行失败：${data.stderr || data.error || '未知错误'}`,
           status: data.success ? 'done' : 'error',
           artifacts,
+          chartImages,
         },
       ]);
-      if (Array.isArray(data.plots)) {
-        data.plots.forEach((b64: string, idx: number) => {
-          if (b64) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: `manual-plot-${Date.now()}-${idx}`,
-                role: 'assistant',
-                type: 'image',
-                content: '手动运行图表',
-                imageData: `data:image/png;base64,${b64}`,
-              },
-            ]);
-          }
-        });
-      }
       await loadGenerated();
     } catch (error) {
       console.error('Failed to run code:', error);
@@ -423,6 +536,36 @@ export default function OmniPage() {
       setStreamingStatus('Code execution failed');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleNewWorkspaceSession = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setCurrentSessionId(null);
+    setMessages([]);
+    setExecutableCode('');
+    setTechDetails({});
+    setShowTechDetails(false);
+    setStageStatuses(idleStages());
+    setStreamingStatus('已开启新的 Workspace 上下文');
+    setLoading(false);
+  };
+
+  const handleSelectHistorySession = async (sessionId: string) => {
+    try {
+      const detail = await getChatSession(sessionId);
+      setCurrentSessionId(sessionId);
+      setMessages((detail.messages || []).map(historyMessageToWorkspaceMessage));
+      setExecutableCode('');
+      setTechDetails({});
+      setShowTechDetails(false);
+      setStageStatuses(idleStages());
+      setStreamingStatus('已恢复历史 Workspace 上下文');
+      await loadGenerated();
+    } catch (error) {
+      console.error('Failed to load workspace history:', error);
+      setStreamingStatus('历史上下文加载失败');
     }
   };
 
@@ -467,7 +610,33 @@ export default function OmniPage() {
     document.addEventListener('mouseup', handleMouseUp);
   };
 
-  if (!isInitialized || !user) {
+  const resizePanelWithKeyboard = (position: 'left-center' | 'center-right', direction: -1 | 1) => {
+    const step = 3;
+    setSizes((current) => {
+      if (position === 'left-center') {
+        const nextLeft = Math.max(10, Math.min(40, current.left + direction * step));
+        const diff = nextLeft - current.left;
+        return { ...current, left: nextLeft, center: current.center - diff };
+      }
+
+      const nextCenter = Math.max(30, Math.min(70, current.center + direction * step));
+      const diff = nextCenter - current.center;
+      return { ...current, center: nextCenter, right: current.right - diff };
+    });
+  };
+
+  const handleResizeKeyDown = (position: 'left-center' | 'center-right', e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Home') {
+      e.preventDefault();
+      setSizes(DEFAULT_PANEL_SIZES);
+      return;
+    }
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    resizePanelWithKeyboard(position, e.key === 'ArrowRight' ? 1 : -1);
+  };
+
+  if (!isInitialized) {
     return (
       <div className="flex h-screen items-center justify-center bg-[#f1f3f6] text-sm text-slate-500">
         正在进入工作区...
@@ -475,34 +644,77 @@ export default function OmniPage() {
     );
   }
 
+  if (!user) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-[#f1f3f6] text-sm text-slate-500">
+        请先登录，正在返回首页...
+      </div>
+    );
+  }
+
+  const workspaceLoadError = [workspaceLoadErrors.files, workspaceLoadErrors.generated]
+    .filter(Boolean)
+    .join('；');
+
+  const handleRetryWorkspaceLoad = () => {
+    setWorkspaceLoadErrors({});
+    void Promise.all([loadFiles(), loadGenerated()]);
+  };
+
+  const renderWorkspacePanel = () => (
+    <WorkspacePanel
+      files={files}
+      selectedFilenames={selectedFilenames}
+      loadError={workspaceLoadError || null}
+      onRetryLoad={handleRetryWorkspaceLoad}
+      onFilesChange={() => { loadFiles(); loadGenerated(); }}
+      onSelectFile={handleWorkspaceSelectFile}
+      onToggleTaskFile={handleToggleTaskFile}
+      onUploadedFilesSelected={handleUploadedFilesSelected}
+      onClearTaskFiles={handleClearTaskFiles}
+      onSelectAllTaskFiles={handleSelectAllTaskFiles}
+      onInvertTaskFiles={handleInvertTaskFiles}
+    />
+  );
+
+  const openMobileResults = (view: 'preview' | 'generated' = selectedFile ? 'preview' : 'generated') => {
+    setMobileResultsView(view);
+    setMobileResultsOpen(true);
+  };
+
   return (
-    <div ref={containerRef} className="flex h-screen overflow-hidden" style={{ backgroundColor: '#f1f3f6' }}>
+    <div ref={containerRef} className="flex h-[100svh] flex-col overflow-hidden md:h-screen md:flex-row" style={{ backgroundColor: '#f1f3f6' }}>
+      {/* Mobile data workspace */}
+      <div className="h-[34svh] min-h-[240px] shrink-0 overflow-hidden border-b border-[#e2e6ed] md:hidden">
+        {renderWorkspacePanel()}
+      </div>
+
       {/* Left Panel - Workspace */}
       <div
-        className="shrink-0 overflow-hidden hidden md:block"
+        className="hidden shrink-0 overflow-hidden md:block"
         style={{ width: `${sizes.left}%` }}
       >
-        <WorkspacePanel
-          files={files}
-          selectedFilenames={selectedFilenames}
-          onFilesChange={() => { loadFiles(); loadGenerated(); }}
-          onSelectFile={handleWorkspaceSelectFile}
-          onToggleTaskFile={handleToggleTaskFile}
-          onUploadedFileSelected={handleUploadedFileSelected}
-          onClearTaskFiles={handleClearTaskFiles}
-          onSelectAllTaskFiles={handleSelectAllTaskFiles}
-          onInvertTaskFiles={handleInvertTaskFiles}
-        />
+        {renderWorkspacePanel()}
       </div>
 
       {/* Resize handle: left | center */}
       <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整数据工作区宽度"
+        aria-valuemin={10}
+        aria-valuemax={40}
+        aria-valuenow={Math.round(sizes.left)}
+        aria-keyshortcuts="ArrowLeft ArrowRight Home"
+        title="方向键调整宽度，Home 恢复默认布局"
+        tabIndex={0}
         className={`resize-handle hidden md:block ${dragging === 'left-center' ? 'dragging' : ''}`}
         onMouseDown={(e) => onMouseDown('left-center', e)}
+        onKeyDown={(e) => handleResizeKeyDown('left-center', e)}
       />
 
       {/* Center Panel - Pipeline */}
-      <div className="min-w-0 flex flex-col overflow-hidden flex-1">
+      <div className="min-h-0 min-w-0 flex flex-1 flex-col overflow-hidden">
         <PipelinePanel
           onSendMessage={handleSendMessage}
           onCancel={handleCancel}
@@ -516,13 +728,26 @@ export default function OmniPage() {
           showTechDetails={showTechDetails}
           onToggleTechDetails={() => setShowTechDetails((v) => !v)}
           contextFilenames={selectedFilenames}
+          sessionId={currentSessionId}
+          onNewSession={handleNewWorkspaceSession}
+          onOpenHistory={() => setHistoryOpen(true)}
         />
       </div>
 
       {/* Resize handle: center | right */}
       <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整结果检查区宽度"
+        aria-valuemin={30}
+        aria-valuemax={70}
+        aria-valuenow={Math.round(sizes.center)}
+        aria-keyshortcuts="ArrowLeft ArrowRight Home"
+        title="方向键调整宽度，Home 恢复默认布局"
+        tabIndex={0}
         className={`resize-handle hidden lg:block ${dragging === 'center-right' ? 'dragging' : ''}`}
         onMouseDown={(e) => onMouseDown('center-right', e)}
+        onKeyDown={(e) => handleResizeKeyDown('center-right', e)}
       />
 
       {/* Right Panel - Split: Inspector top + Generated Files bottom */}
@@ -551,6 +776,117 @@ export default function OmniPage() {
             }}
           />
         </div>
+      </div>
+
+      <HistoryDialog
+        isOpen={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        onSelectConversation={(sessionId) => {
+          void handleSelectHistorySession(sessionId);
+        }}
+      />
+
+      <div className="lg:hidden">
+        <button
+          type="button"
+          onClick={() => openMobileResults()}
+          className="fixed bottom-4 right-4 z-40 inline-flex items-center gap-2 rounded-full border border-[#d8dde7] bg-white px-4 py-3 text-sm font-semibold text-[#1e2330] shadow-lg shadow-slate-900/10 transition-all hover:border-[#7c3aed]/40 hover:text-[#6d28d9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c3aed] focus-visible:ring-offset-2 focus-visible:ring-offset-[#f1f3f6] active:scale-[0.98]"
+          aria-label="打开预览与生成结果面板"
+        >
+          {selectedFile ? <Eye size={16} className="text-[#7c3aed]" /> : <FileText size={16} className="text-[#7c3aed]" />}
+          <span>{selectedFile ? '预览当前文件' : '预览与结果'}</span>
+          {generatedFiles.length > 0 && (
+            <span className="rounded-full bg-[#ede9fe] px-2 py-0.5 text-[10px] font-bold text-[#6d28d9]">
+              {generatedFiles.length}
+            </span>
+          )}
+        </button>
+
+        {mobileResultsOpen && (
+          <div
+            className="fixed inset-0 z-50 flex items-end bg-[#1e2330]/30 p-3 sm:p-5"
+            role="dialog"
+            aria-modal="true"
+            aria-label="预览与生成结果"
+            onClick={() => setMobileResultsOpen(false)}
+          >
+            <div
+              className="mx-auto flex h-[min(78svh,680px)] w-full max-w-3xl flex-col overflow-hidden rounded-[1.5rem] border border-[#d8dde7] bg-white shadow-[0_24px_70px_rgba(30,35,48,0.22)]"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-[#e2e6ed] bg-[#eef3fa] px-4 py-3">
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-[#1e2330]">预览与结果</h2>
+                  <p className="mt-0.5 truncate text-[11px] text-[#5b6478]">检查数据结构，查看生成文件</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMobileResultsOpen(false)}
+                  className="rounded-full border border-[#e2e6ed] bg-white p-2 text-[#5b6478] shadow-sm transition-colors hover:bg-[#f8fafc] hover:text-[#1e2330] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c3aed] focus-visible:ring-offset-2"
+                  aria-label="关闭预览与结果面板"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div
+                role="tablist"
+                aria-label="切换预览与生成结果"
+                className="grid grid-cols-2 border-b border-[#e2e6ed] bg-white p-1.5 text-xs font-semibold"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  id="mobile-results-preview-tab"
+                  aria-selected={mobileResultsView === 'preview'}
+                  aria-controls="mobile-results-preview-panel"
+                  onClick={() => setMobileResultsView('preview')}
+                  className={`rounded-xl px-3 py-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c3aed] focus-visible:ring-offset-1 ${mobileResultsView === 'preview' ? 'bg-[#ede9fe] text-[#6d28d9]' : 'text-[#5b6478] hover:bg-[#f8fafc]'}`}
+                >
+                  文件预览
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="mobile-results-generated-tab"
+                  aria-selected={mobileResultsView === 'generated'}
+                  aria-controls="mobile-results-generated-panel"
+                  onClick={() => setMobileResultsView('generated')}
+                  className={`rounded-xl px-3 py-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c3aed] focus-visible:ring-offset-1 ${mobileResultsView === 'generated' ? 'bg-[#ede9fe] text-[#6d28d9]' : 'text-[#5b6478] hover:bg-[#f8fafc]'}`}
+                >
+                  生成结果 {generatedFiles.length > 0 ? `(${generatedFiles.length})` : ''}
+                </button>
+              </div>
+
+              <div
+                id={mobileResultsView === 'preview' ? 'mobile-results-preview-panel' : 'mobile-results-generated-panel'}
+                role="tabpanel"
+                aria-labelledby={mobileResultsView === 'preview' ? 'mobile-results-preview-tab' : 'mobile-results-generated-tab'}
+                tabIndex={0}
+                className="min-h-0 flex-1 bg-[#f1f3f6] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#7c3aed]"
+              >
+                {mobileResultsView === 'preview' ? (
+                  <InspectorPanel
+                    selectedFile={selectedFile}
+                    preview={preview}
+                    generatedFiles={generatedFiles}
+                    onSelectGenerated={(filename) => {
+                      void handlePreviewFile(filename);
+                    }}
+                  />
+                ) : (
+                  <GeneratedResultsPanel
+                    files={generatedFiles}
+                    onSelectFile={(file) => {
+                      void handlePreviewFile(file.filename);
+                      setMobileResultsView('preview');
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

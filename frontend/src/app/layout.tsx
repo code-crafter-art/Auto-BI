@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import "katex/dist/katex.min.css";
 import "./globals.css";
 import { AuthProvider } from "@/lib/contexts/AuthContext";
 
@@ -28,7 +29,7 @@ export default function RootLayout({
       lang="zh-CN"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
-      <body className="min-h-full flex flex-col m-0 p-0 overflow-hidden bg-gradient-to-br from-blue-50 via-white to-purple-50">
+      <body className="min-h-full flex flex-col m-0 p-0 overflow-x-hidden bg-[#f1f3f6]">
         <AuthProvider>
           {children}
         </AuthProvider>

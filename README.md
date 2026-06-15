@@ -126,8 +126,16 @@ data/demo_business_orders.csv
 ### 后端检查
 
 ```bash
-cd backend
-python -m py_compile main.py routers/omni_data.py services/code_sandbox.py
+python - <<'PY'
+from pathlib import Path
+import py_compile
+root = Path('backend')
+excluded = {'venv', '.venv', 'chroma_data', '__pycache__'}
+files = [p for p in root.rglob('*.py') if not any(part in excluded for part in p.parts)]
+for path in files:
+    py_compile.compile(str(path), doraise=True)
+print(f'compiled {len(files)} backend Python files')
+PY
 ```
 
 ### 前端检查
@@ -136,6 +144,13 @@ python -m py_compile main.py routers/omni_data.py services/code_sandbox.py
 cd frontend
 npm run lint
 npm run build
+```
+
+### 健康检查
+
+```bash
+curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:3000/health
 ```
 
 ### Docker 启动

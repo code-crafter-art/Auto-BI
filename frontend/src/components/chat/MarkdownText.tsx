@@ -1,7 +1,9 @@
 "use client";
 
 import ReactMarkdown from "react-markdown";
+import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 
 interface MarkdownTextProps {
   text: string;
@@ -20,13 +22,64 @@ function normalizePythonCodeBlocks(text: string) {
     .replace(/<python_code_block>\s*([\s\S]*)$/gi, (_match, code: string) => toFence(code));
 }
 
+function normalizePlainTextTables(text: string) {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const result: string[] = [];
+  let index = 0;
+  let inFence = false;
+
+  const splitRow = (line: string) => line.trim().split(/\t+| {2,}/).map((cell) => cell.trim()).filter(Boolean);
+  const isTableLine = (line: string) => {
+    if (!line.trim() || /^\s*[-*+]\s+/.test(line) || /^\s*\d+[.)]\s+/.test(line)) return false;
+    return splitRow(line).length >= 2;
+  };
+  const escapeCell = (cell: string) => cell.replace(/\|/g, "\\|");
+
+  while (index < lines.length) {
+    const line = lines[index];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      result.push(line);
+      index += 1;
+      continue;
+    }
+    if (inFence || !isTableLine(line)) {
+      result.push(line);
+      index += 1;
+      continue;
+    }
+
+    const rows: string[][] = [];
+    let cursor = index;
+    while (cursor < lines.length && isTableLine(lines[cursor])) {
+      rows.push(splitRow(lines[cursor]));
+      cursor += 1;
+    }
+
+    const columnCount = Math.max(...rows.map((row) => row.length));
+    if (rows.length >= 2 && columnCount >= 2) {
+      const normalizedRows = rows.map((row) => Array.from({ length: columnCount }, (_, i) => escapeCell(row[i] || "")));
+      result.push(`| ${normalizedRows[0].join(" | ")} |`);
+      result.push(`| ${Array.from({ length: columnCount }, () => "---").join(" | ")} |`);
+      normalizedRows.slice(1).forEach((row) => result.push(`| ${row.join(" | ")} |`));
+      index = cursor;
+    } else {
+      result.push(line);
+      index += 1;
+    }
+  }
+
+  return result.join("\n");
+}
+
 export default function MarkdownText({ text }: MarkdownTextProps) {
-  const normalizedText = normalizePythonCodeBlocks(text);
+  const normalizedText = normalizePlainTextTables(normalizePythonCodeBlocks(text));
 
   return (
     <div className="markdown-body">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
         components={{
           h1: ({ children }) => <h1 className="text-base font-bold text-slate-800 mt-3 mb-1.5">{children}</h1>,
           h2: ({ children }) => <h2 className="text-sm font-bold text-slate-800 mt-3 mb-1.5">{children}</h2>,
@@ -38,6 +91,14 @@ export default function MarkdownText({ text }: MarkdownTextProps) {
           li: ({ children }) => <li className="leading-relaxed">{children}</li>,
           strong: ({ children }) => <strong className="font-semibold text-slate-700">{children}</strong>,
           hr: () => <hr className="my-2 border-slate-100" />,
+          table: ({ children }) => (
+            <div className="my-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+              <table className="min-w-full border-collapse text-[12px] text-slate-600">{children}</table>
+            </div>
+          ),
+          thead: ({ children }) => <thead className="bg-slate-50 text-slate-700">{children}</thead>,
+          th: ({ children }) => <th className="border-b border-slate-200 px-2 py-1.5 text-left font-semibold whitespace-nowrap">{children}</th>,
+          td: ({ children }) => <td className="border-t border-slate-100 px-2 py-1.5 align-top">{children}</td>,
           code: ({ className, children, ...props }) => {
             const isInline = !className;
             if (isInline) {

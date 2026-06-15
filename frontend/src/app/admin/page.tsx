@@ -276,9 +276,13 @@ export default function AdminPage() {
                     <tr key={u.id} className="hover:bg-slate-50/50 transition-colors group">
                       <td className="px-5 py-3.5">
                         <div className="flex items-center gap-3">
-                          <div className="w-9 h-9 rounded-full overflow-hidden bg-gradient-to-br from-[#7c3aed] to-[#a855f7] flex items-center justify-center text-white text-sm font-bold shrink-0">
+                          <div className="w-9 h-9 rounded-full overflow-hidden bg-[#7c3aed] flex items-center justify-center text-white text-sm font-bold shrink-0">
                             {u.avatar_url ? (
-                              <img src={`${getApiBaseUrl()}${u.avatar_url}`} alt="" className="w-full h-full object-cover" />
+                              <span
+                                aria-hidden="true"
+                                className="block h-full w-full bg-cover bg-center"
+                                style={{ backgroundImage: `url(${JSON.stringify(`${getApiBaseUrl()}${u.avatar_url}`)})` }}
+                              />
                             ) : (
                               u.username[0].toUpperCase()
                             )}
@@ -494,7 +498,7 @@ export default function AdminPage() {
                     {editForm.password && (
                       <button
                         onClick={() => setEditForm(f => ({ ...f, password: '' }))}
-                        className="px-3 py-2 text-xs text-slate-400 hover:text-red-500 rounded-lg hover:bg-red-50 transition-colors"
+                        className="px-3 py-2 text-xs text-red-600 rounded-lg hover:bg-red-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/30"
                       >
                         清除
                       </button>

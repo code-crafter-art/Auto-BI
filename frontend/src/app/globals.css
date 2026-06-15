@@ -97,6 +97,30 @@
   animation: rotate-dash 2s linear infinite;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+
+  .animate-ping,
+  .animate-pulse,
+  .animate-spin,
+  .animate-fade-in-up,
+  .animate-fade-in,
+  .animate-pulse-dot,
+  .animate-shimmer,
+  .animate-border-glow,
+  .animate-progress,
+  .animate-rotate-dash {
+    animation: none !important;
+  }
+}
+
 /* ===== Glass morphism utility ===== */
 .glass {
   background: rgba(255, 255, 255, 0.7);
@@ -156,12 +180,15 @@
   transition: all 0.15s;
 }
 .resize-handle:hover,
+.resize-handle:focus-visible,
 .resize-handle.dragging {
-  background: rgba(59, 130, 246, 0.08);
+  background: rgba(124, 58, 237, 0.08);
+  outline: none;
 }
 .resize-handle:hover::after,
+.resize-handle:focus-visible::after,
 .resize-handle.dragging::after {
-  background: #3b82f6;
+  background: #7c3aed;
   height: 48px;
   width: 3px;
 }

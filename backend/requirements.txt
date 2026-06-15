@@ -8,9 +8,20 @@ langchain
 langchain-community
 chromadb
 pandas
+openpyxl
+xlrd
+xlsxwriter
+pyarrow
+polars
+duckdb
 numpy
+scipy
+scikit-learn
+statsmodels
 matplotlib
 seaborn
+plotly
+tabulate
 python-dotenv
 pydantic
 pydantic-settings
@@ -19,3 +30,5 @@ langchain-openai
 python-multipart
 pyjwt
 bcrypt
+pypdf
+PyMuPDF

@@ -47,14 +47,23 @@ export default function GeneratedResultsPanel({ files, onSelectFile }: Generated
     }
   };
 
+  const handleFileRowKeyDown = (e: React.KeyboardEvent<HTMLDivElement>, file: GenFile) => {
+    if (e.currentTarget !== e.target) return;
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    onSelectFile(file);
+  };
+
   if (files.length === 0) {
     return (
-      <div className="flex flex-col items-center justify-center h-full text-[#919bac] gap-2">
-        <div className="w-10 h-10 rounded-xl bg-white shadow-sm flex items-center justify-center">
-          <FileText size={18} className="text-slate-300" />
+      <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center">
+        <div className="w-11 h-11 rounded-2xl bg-white shadow-sm border border-[#e2e6ed] flex items-center justify-center">
+          <FileText size={18} className="text-[#7c3aed]" />
         </div>
-        <p className="text-xs">暂无生成结果</p>
-        <p className="text-[10px]">提交分析任务后，结果将显示在此处</p>
+        <p className="text-xs font-semibold text-[#1e2330]">生成结果会保存在这里</p>
+        <p className="max-w-[220px] text-[10px] leading-relaxed text-[#5b6478]">
+          分析完成后，图表、表格和报告文件会出现在这里，可预览或下载。
+        </p>
       </div>
     );
   }
@@ -72,8 +81,12 @@ export default function GeneratedResultsPanel({ files, onSelectFile }: Generated
           return (
             <div
               key={f.filename}
-              className="flex items-center gap-2.5 px-3 py-2 rounded-lg hover:bg-white/80 transition-colors group cursor-pointer"
+              role="button"
+              tabIndex={0}
+              aria-label={`预览生成结果 ${f.filename}`}
+              className="group flex cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 transition-colors hover:bg-white/80 focus-visible:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c3aed] focus-visible:ring-offset-2 focus-visible:ring-offset-[#f1f3f6]"
               onClick={() => onSelectFile(f)}
+              onKeyDown={(e) => handleFileRowKeyDown(e, f)}
             >
               <div className="w-8 h-8 rounded-lg bg-white shadow-sm flex items-center justify-center shrink-0">
                 {isImg ? (
@@ -88,11 +101,13 @@ export default function GeneratedResultsPanel({ files, onSelectFile }: Generated
                 <p className="text-xs text-slate-600 truncate">{f.filename}</p>
                 <p className="text-[10px] text-[#919bac]">{formatSize(f.size)}</p>
               </div>
-              <div className="flex gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+              <div className="flex shrink-0 gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                 <button
+                  type="button"
                   onClick={(e) => { e.stopPropagation(); onSelectFile(f); }}
-                  className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-[#7c3aed] transition-colors"
+                  className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-[#7c3aed] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c3aed] focus-visible:ring-offset-1"
                   title="预览"
+                  aria-label={`预览 ${f.filename}`}
                 >
                   <Eye size={13} />
                 </button>
@@ -100,8 +115,10 @@ export default function GeneratedResultsPanel({ files, onSelectFile }: Generated
                   type="button"
                   disabled={isDownloading}
                   onClick={(e) => { e.stopPropagation(); handleDownload(f.filename); }}
-                  className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-emerald-600 disabled:opacity-60 transition-colors"
+                  className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-emerald-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-1 disabled:opacity-60"
                   title="下载"
+                  aria-label={`下载 ${f.filename}`}
+                  aria-busy={isDownloading}
                 >
                   {isDownloading ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
                 </button>

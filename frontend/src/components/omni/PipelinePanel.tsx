@@ -1,8 +1,9 @@
 "use client";
 
+import Image from "next/image";
 import React, { useState, useCallback, useEffect } from "react";
 import MarkdownText from "@/components/chat/MarkdownText";
-import { Play, Code2, Copy, Check, StopCircle, ArrowLeft, Download, FileText, Sparkles } from "lucide-react";
+import { Play, Code2, Copy, Check, StopCircle, ArrowLeft, Download, FileText, Sparkles, History, PlusCircle } from "lucide-react";
 import { omniDownloadGeneratedFile } from "@/lib/api/client";
 import type { ChatMessage, OmniArtifactRef, OmniMode, OmniOutputType, OmniTaskOptions, StageId, StageStatus } from "./types";
 
@@ -38,6 +39,9 @@ interface PipelinePanelProps {
   showTechDetails?: boolean;
   onToggleTechDetails?: () => void;
   contextFilenames: string[];
+  sessionId?: string | null;
+  onNewSession?: () => void;
+  onOpenHistory?: () => void;
 }
 
 async function downloadArtifact(filename: string) {
@@ -73,6 +77,55 @@ function ArtifactChips({ artifacts }: { artifacts?: OmniArtifactRef[] }) {
   );
 }
 
+function ChartFigure({ image }: { image: { src: string; title: string; filename?: string } }) {
+  return (
+    <figure className="my-3 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+      <Image
+        src={image.src}
+        alt={image.title}
+        width={960}
+        height={540}
+        unoptimized
+        className="h-auto max-w-full"
+        style={{ maxHeight: "460px", objectFit: "contain" }}
+      />
+      <figcaption className="border-t border-slate-100 bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
+        {image.title}
+      </figcaption>
+    </figure>
+  );
+}
+
+function MessageWithCharts({ msg }: { msg: ChatMessage }) {
+  const images = msg.type === "image" && msg.imageData
+    ? [{ src: msg.imageData, title: msg.content || "分析图表" }]
+    : msg.chartImages || [];
+
+  if (images.length === 0) return <MarkdownText text={msg.content} />;
+
+  const blocks = msg.content.split(/\n{2,}/);
+  const used = new Set<number>();
+  const rendered: React.ReactNode[] = [];
+
+  blocks.forEach((block, blockIndex) => {
+    rendered.push(<MarkdownText key={`text-${blockIndex}`} text={block} />);
+    images.forEach((image, imageIndex) => {
+      if (used.has(imageIndex)) return;
+      const marker = new RegExp(`(?:图|Figure|Fig\\.)\\s*${imageIndex + 1}(?!\\d)`, "i");
+      if (marker.test(block)) {
+        used.add(imageIndex);
+        rendered.push(<ChartFigure key={`chart-${imageIndex}`} image={image} />);
+      }
+    });
+  });
+
+  images.forEach((image, imageIndex) => {
+    if (!used.has(imageIndex)) rendered.push(<ChartFigure key={`chart-tail-${imageIndex}`} image={image} />);
+  });
+
+  return <>{rendered}</>;
+}
+
 export default function PipelinePanel({
   onSendMessage,
   onCancel,
@@ -86,6 +139,9 @@ export default function PipelinePanel({
   showTechDetails,
   onToggleTechDetails,
   contextFilenames,
+  sessionId,
+  onNewSession,
+  onOpenHistory,
 }: PipelinePanelProps) {
   const [query, setQuery] = useState("");
   const [selectedMode, setSelectedMode] = useState<OmniMode>("analysis");
@@ -143,14 +199,14 @@ export default function PipelinePanel({
   const getStageStatus = (id: StageId) => stageStatuses[id] || "idle";
   const quickPrompts = selectedMode === "transform"
     ? ["清洗缺失值和重复行，并导出新的结果表", "按关键字段合并多个表，并生成汇总 CSV", "识别异常值，新增标记列并保存处理后的数据"]
-    : ["生成一份数据质量和字段概览报告", "找出最重要的业务趋势并生成关键图表", "分析核心指标的分布、相关性和异常点"];
+    : ["检查缺失值、重复行和异常值", "分析销售额、利润率和趋势变化", "对比渠道、地区或品类表现", "生成一份经营分析摘要"];
 
   return (
     <div className="flex flex-col h-full bg-[#eef3fa]">
       {/* Pipeline progress bar */}
-      <div className="bg-white border-b border-[#e2e6ed] px-4 pt-3 pb-2 shadow-sm">
+      <div className="bg-white border-b border-[#e2e6ed] px-3 pt-2.5 pb-2 shadow-sm sm:px-4 sm:pt-3">
         {/* Top bar: version switcher only - Profile moved to Sidebar */}
-        <div className="flex justify-between items-center -mt-1 mb-1">
+        <div className="flex justify-between items-center -mt-1 mb-1 gap-2">
           <a
             href="/classic"
             className="flex items-center gap-1 text-[10px] text-slate-400 hover:text-[#7c3aed] transition-colors px-1.5 py-1 rounded hover:bg-[#ede9fe]/30"
@@ -158,7 +214,36 @@ export default function PipelinePanel({
             <ArrowLeft size={10} />
             经典版
           </a>
-          <div></div>
+          <div className="flex items-center gap-1.5">
+            {sessionId && (
+              <span className="hidden rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 sm:inline-flex" title={sessionId}>
+                上下文已开启
+              </span>
+            )}
+            {onOpenHistory && (
+              <button
+                type="button"
+                onClick={onOpenHistory}
+                className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10px] text-slate-500 transition-colors hover:bg-[#ede9fe]/50 hover:text-[#6d28d9]"
+                title="打开 Workspace 历史上下文"
+              >
+                <History size={11} />
+                历史
+              </button>
+            )}
+            {onNewSession && (
+              <button
+                type="button"
+                onClick={onNewSession}
+                className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10px] text-slate-500 transition-colors hover:bg-emerald-50 hover:text-emerald-700"
+                title="开启新的 Workspace 上下文"
+                disabled={loading}
+              >
+                <PlusCircle size={11} />
+                新上下文
+              </button>
+            )}
+          </div>
         </div>
         {/* Overall progress bar */}
         {STAGES.some((s) => getStageStatus(s.id) !== "idle") && (
@@ -177,7 +262,7 @@ export default function PipelinePanel({
         )}
 
         {/* Step indicators */}
-        <div className="flex items-center justify-between gap-1">
+        <div className="flex items-center justify-between gap-1" role="status" aria-live="polite" aria-label={streamingStatus || "Agent pipeline status"}>
           {STAGES.map((stage, i) => {
             const status = getStageStatus(stage.id);
             const isActive = status === "active";
@@ -186,7 +271,7 @@ export default function PipelinePanel({
                 <div className="flex flex-col items-center gap-1 min-w-0">
                   {/* Icon circle */}
                   <div
-                    className={`relative w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold transition-all duration-500 ${
+                    className={`relative h-8 w-8 rounded-full flex items-center justify-center text-[11px] font-bold transition-all duration-500 sm:h-9 sm:w-9 sm:text-xs ${
                       isActive
                         ? "bg-[#7c3aed] text-white ring-4 ring-[#ede9fe] shadow-lg shadow-[#7c3aed]/20 scale-110"
                         : status === "done"
@@ -228,11 +313,11 @@ export default function PipelinePanel({
                     {isActive ? (
                       <span className="flex items-center gap-1">
                         <span className="relative flex h-1.5 w-1.5">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#a78bfa] opacity-75" />
                           <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-[#7c3aed]" />
                         </span>
                         {stage.label}
-                        <span className="text-blue-400 font-mono">
+                        <span className="font-mono text-[#7c3aed]">
                           {".".repeat(dotCount)}{" ".repeat(3 - dotCount)}
                         </span>
                       </span>
@@ -267,60 +352,71 @@ export default function PipelinePanel({
       </div>
 
       {/* Chat / Output area */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4" id="omni-chat-area">
+      <div className="flex-1 overflow-y-auto p-3 space-y-3 sm:p-4 sm:space-y-4" id="omni-chat-area">
         {messages.length === 0 && (
-          <div className="flex flex-col items-center justify-center h-full text-center text-slate-400">
-            <div className="w-16 h-16 rounded-full bg-slate-100 flex items-center justify-center mb-3">
-              <span className="text-2xl">🔬</span>
-            </div>
-            <p className="text-sm font-medium">OmniData-Agent</p>
-            <p className="text-xs mt-1 max-w-xs">
-              上传数据文件，输入分析需求，AI 将自动完成数据分析全流程
-            </p>
-            <div className="mt-5 grid w-full max-w-xl grid-cols-1 gap-2 px-2 sm:grid-cols-3">
-              {quickPrompts.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  onClick={() => setQuery(prompt)}
-                  className="rounded-2xl border border-white bg-white/70 p-3 text-left text-[11px] leading-relaxed text-slate-500 shadow-sm hover:border-[#7c3aed]/20 hover:text-[#7c3aed] hover:shadow-md transition-all"
-                >
-                  <span className="mb-1 flex items-center gap-1 font-semibold text-slate-600">
-                    <Sparkles size={12} className="text-[#7c3aed]" />
-                    快捷任务
-                  </span>
-                  {prompt}
-                </button>
-              ))}
+          <div className="flex min-h-full items-center justify-center px-2 py-8 text-center">
+            <div className="w-full max-w-2xl rounded-2xl border border-[#e2e6ed] bg-white/75 p-4 shadow-sm sm:rounded-3xl sm:p-6">
+              <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#ede9fe] text-2xl">
+                🔬
+              </div>
+              <p className="text-base font-semibold text-[#1e2330]">选择数据文件，然后描述分析问题</p>
+              <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-[#5b6478]">
+                左侧勾选文件作为本次分析范围，Agent 会读取样本结构、生成代码并输出图表、表格或报告。
+              </p>
+
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[10px] text-[#5b6478]">
+                <span className="rounded-full bg-[#f1f3f6] px-2.5 py-1">1 上传文件</span>
+                <span className="text-[#919bac]">→</span>
+                <span className="rounded-full bg-[#f1f3f6] px-2.5 py-1">2 勾选范围</span>
+                <span className="text-[#919bac]">→</span>
+                <span className="rounded-full bg-[#f1f3f6] px-2.5 py-1">3 输入问题</span>
+              </div>
+
+              {contextFilenames.length > 0 ? (
+                <div className="mx-auto mt-4 max-w-md rounded-xl bg-[#f7f4ff] px-3 py-2 text-left text-[11px] text-[#5b6478] border border-[#d8cafe]">
+                  <span className="font-semibold text-[#6d28d9]">已选择 {contextFilenames.length} 个文件：</span>
+                  <span className="ml-1">{contextFilenames.slice(0, 2).join("、")}{contextFilenames.length > 2 ? ` 等 ${contextFilenames.length} 个` : ""}</span>
+                </div>
+              ) : (
+                <div className="mx-auto mt-4 max-w-md rounded-xl bg-amber-50 px-3 py-2 text-[11px] text-amber-800 border border-amber-100">
+                  还没有选择分析文件。请先在左侧文件列表勾选一个数据文件。
+                </div>
+              )}
+
+              <div className="mt-5 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+                {quickPrompts.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => setQuery(prompt)}
+                    className="rounded-2xl border border-[#e2e6ed] bg-white p-3 text-left text-[11px] leading-relaxed text-[#5b6478] shadow-sm hover:border-[#7c3aed]/30 hover:text-[#6d28d9] hover:shadow-md transition-all"
+                  >
+                    <span className="mb-1 flex items-center gap-1 font-semibold text-[#1e2330]">
+                      <Sparkles size={12} className="text-[#7c3aed]" />
+                      分析模板
+                    </span>
+                    {prompt}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         )}
 
         {messages.map((msg) => (
           <div key={msg.id} className="animate-fade-in-up">
-            {msg.type === "image" && msg.imageData ? (
-              <div className="flex justify-center">
-                <img
-                  src={msg.imageData}
-                  alt="分析图表"
-                  className="rounded-xl border border-slate-200 max-w-full shadow-sm"
-                  style={{ maxHeight: "400px" }}
-                />
-              </div>
-            ) : (
-              <div
-                className={`p-3 rounded-xl text-sm leading-relaxed ${
-                  msg.role === "user"
-                    ? "bg-white text-slate-800 border border-slate-200 ml-12 shadow-sm border-l-4 border-l-[#7c3aed]"
-                    : msg.type === "error"
-                    ? "bg-red-50 text-red-700 border border-red-200 mr-12"
-                    : "bg-white text-slate-700 border border-slate-200 mr-12 shadow-sm"
-                }`}
-              >
-                <MarkdownText text={msg.content} />
-                {msg.role === "assistant" && <ArtifactChips artifacts={msg.artifacts} />}
-              </div>
-            )}
+            <div
+              className={`p-3 rounded-xl text-sm leading-relaxed ${
+                msg.role === "user"
+                  ? "bg-[#f7f4ff] text-slate-800 border border-[#d8cafe] sm:ml-12 shadow-sm"
+                  : msg.type === "error"
+                  ? "bg-red-50 text-red-700 border border-red-200 sm:mr-12"
+                  : "bg-white text-slate-700 border border-slate-200 sm:mr-12 shadow-sm"
+              }`}
+            >
+              <MessageWithCharts msg={msg} />
+              {msg.role === "assistant" && <ArtifactChips artifacts={msg.artifacts} />}
+            </div>
           </div>
         ))}
 
@@ -406,9 +502,9 @@ export default function PipelinePanel({
         </div>
       )}
       {/* Chat Input Base - Gemini-style pill */}
-      <div className="border-t border-[#e2e6ed] bg-white px-4 py-3 shadow-[0_-1px_3px_rgba(0,0,0,0.03)]">
+      <div className="border-t border-[#e2e6ed] bg-white px-3 py-2.5 shadow-[0_-1px_3px_rgba(0,0,0,0.03)] sm:px-4 sm:py-3">
         {contextFilenames.length > 0 ? (
-          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+          <div className="mb-2 flex flex-wrap items-center gap-1.5" role="status" aria-live="polite">
             <span className="text-[10px] font-semibold text-slate-400">本次任务文件</span>
             {contextFilenames.slice(0, 4).map((filename) => (
               <span key={filename} className="max-w-[160px] truncate rounded-full bg-[#ede9fe] px-2 py-0.5 text-[10px] text-[#7c3aed]" title={filename}>
@@ -420,12 +516,12 @@ export default function PipelinePanel({
             )}
           </div>
         ) : (
-          <div className="mb-2 text-[10px] text-amber-500">未选择任务文件：本次请求将不附带数据上下文</div>
+          <div className="mb-2 text-[10px] text-amber-700" role="status" aria-live="polite">未选择任务文件：本次请求将不附带数据上下文</div>
         )}
         <form onSubmit={handleSubmit}>
           <div
             className={
-              "flex items-center gap-1.5 px-5 py-2.5 rounded-full border border-slate-300/60 bg-zinc-50 shadow-sm transition-all duration-200" +
+              "flex items-center gap-1.5 px-3 py-2.5 rounded-2xl border border-slate-300/60 bg-zinc-50 shadow-sm transition-all duration-200 sm:rounded-full sm:px-5" +
               (loading ? " opacity-70" : " focus-within:border-[#7c3aed]/40 focus-within:shadow-[0_0_0_3px_rgba(124,58,237,0.08)] focus-within:bg-white")
             }
           >
@@ -434,7 +530,8 @@ export default function PipelinePanel({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="输入您的数据处理需求..."
-              className="flex-1 min-w-0 bg-transparent text-sm text-slate-700 placeholder-slate-400 outline-none border-none"
+              aria-label="输入数据处理需求"
+              className="flex-1 min-w-0 bg-transparent text-sm text-[#1e2330] placeholder:text-[#5b6478] outline-none border-none"
               disabled={loading}
             />
 
@@ -454,6 +551,7 @@ export default function PipelinePanel({
                   onChange={(e) => setOutputType(e.target.value as OmniOutputType)}
                   className="hidden sm:block shrink-0 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-1 text-xs text-slate-500 outline-none hover:bg-slate-50 focus:border-[#7c3aed]/40"
                   title="输出目标"
+                  aria-label="选择输出目标"
                 >
                   <option value="auto">自动输出</option>
                   <option value="report">报告</option>
@@ -465,6 +563,9 @@ export default function PipelinePanel({
                   <button
                     type="button"
                     onClick={() => setMenuOpen(!menuOpen)}
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    aria-label="选择任务模式"
                     className={
                       "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-all border" +
                       (selectedMode === 'analysis'
@@ -484,11 +585,13 @@ export default function PipelinePanel({
                   </button>
 
                   {menuOpen && (
-                    <div className="absolute bottom-full right-0 mb-1.5 w-72 bg-white rounded-2xl shadow-xl border border-slate-200 py-2 z-50 animate-fade-in-up">
-                      <div className="px-4 py-1.5 text-[10px] text-slate-400 font-semibold uppercase tracking-wider">选择任务模式</div>
+                    <div role="menu" className="absolute bottom-full right-0 mb-1.5 w-72 bg-white rounded-2xl shadow-xl border border-slate-200 py-2 z-50 animate-fade-in-up">
+                      <div className="px-4 py-1.5 text-[10px] text-slate-400 font-semibold">选择任务模式</div>
 
                       <button
                         type="button"
+                        role="menuitemradio"
+                        aria-checked={selectedMode === 'analysis'}
                         onClick={() => { setSelectedMode('analysis'); setMenuOpen(false); }}
                         className={"w-full flex items-start gap-3 px-4 py-2.5 text-left transition-colors" + (selectedMode === 'analysis' ? " bg-blue-50/60" : " hover:bg-slate-50")}
                       >
@@ -506,6 +609,8 @@ export default function PipelinePanel({
 
                       <button
                         type="button"
+                        role="menuitemradio"
+                        aria-checked={selectedMode === 'transform'}
                         onClick={() => { setSelectedMode('transform'); setMenuOpen(false); }}
                         className={"w-full flex items-start gap-3 px-4 py-2.5 text-left transition-colors" + (selectedMode === 'transform' ? " bg-emerald-50/60" : " hover:bg-slate-50")}
                       >
@@ -525,6 +630,8 @@ export default function PipelinePanel({
                 <button
                   type="submit"
                   disabled={!query.trim()}
+                  aria-label="提交分析需求"
+                  title="提交分析需求"
                   className={
                     "shrink-0 w-8 h-8 rounded-full flex items-center justify-center transition-all duration-200" +
                     (query.trim()

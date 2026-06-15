@@ -7,6 +7,8 @@ const nextConfig: NextConfig = {
     "analyst.codelight.cc.cd",
   ],
   experimental: {
+    // 文件上传会通过 Next.js proxy 转发到 FastAPI；默认 10MB 会导致大文件上传慢/截断。
+    proxyClientMaxBodySize: '200mb',
     // 长分析请求（LLM + SQL 执行）可能需要 2-3 分钟
     proxyTimeout: 300_000,
   },

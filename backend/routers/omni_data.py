@@ -18,15 +18,25 @@ import math
 import uuid
 import logging
 import re
+import time
+import hashlib
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File, Depends
 from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
+from chat_database import get_chat_db
 from models.user import User
 from routers.auth import get_user_from_token
+from services.chat_history_service import (
+    append_assistant_message_by_session_id,
+    append_user_message,
+    get_or_create_session,
+    load_recent_history,
+)
 from services.code_sandbox import (
     execute_code,
     get_user_upload_dir,
@@ -50,11 +60,21 @@ class AnalyzeRequest(BaseModel):
     files: list[str] = []
     mode: Optional[str] = "analysis"
     output_type: Optional[str] = "auto"
+    session_id: Optional[str] = None
 
 # ──────────── File Management ────────────
 
-ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".sqlite", ".db", ".json"}
+ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".sqlite", ".db", ".json", ".pdf"}
 SAFE_FILENAME_RE = re.compile(r"[^\w.()\-一-鿿 ]+", re.UNICODE)
+CACHE_DIRNAME = ".omni_cache"
+CACHE_VERSION = "v3"
+MAX_UPLOAD_BYTES = int(os.getenv("OMNI_MAX_UPLOAD_BYTES", str(200 * 1024 * 1024)))
+UPLOAD_CHUNK_BYTES = int(os.getenv("OMNI_UPLOAD_CHUNK_BYTES", str(1024 * 1024)))
+FILE_CONTEXT_CHAR_LIMIT = int(os.getenv("OMNI_FILE_CONTEXT_CHARS", "6000"))
+FILE_BLOCK_CHAR_LIMIT = int(os.getenv("OMNI_FILE_BLOCK_CHARS", "18000"))
+PDF_MAX_PAGES = min(30, int(os.getenv("OMNI_PDF_MAX_PAGES", "30")))
+PDF_MAX_CHARS = int(os.getenv("OMNI_PDF_MAX_CHARS", "20000"))
+PDF_PREVIEW_CHARS = int(os.getenv("OMNI_PDF_PREVIEW_CHARS", "8000"))
 
 
 def _resolve_under(base_dir: str, filename: str) -> str:
@@ -100,61 +120,386 @@ def _rows_to_json_safe(rows: list[dict]) -> list[dict]:
     return [{k: _json_safe_value(v) for k, v in row.items()} for row in rows]
 
 
-def _read_json_dataframe(path: str):
+def _truncate_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...（上下文过长，已截断到 {limit} 字符）"
+
+
+def _cache_dir(upload_dir: str) -> str:
+    path = os.path.join(upload_dir, CACHE_DIRNAME)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _cache_path(upload_dir: str, filename: str) -> str:
+    digest = hashlib.sha256(filename.encode("utf-8")).hexdigest()
+    return os.path.join(_cache_dir(upload_dir), f"{digest}.json")
+
+
+def _file_cache_meta(path: str, filename: str) -> dict:
+    stat = os.stat(path)
+    return {
+        "version": CACHE_VERSION,
+        "filename": filename,
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _load_file_cache(upload_dir: str, filename: str) -> Optional[dict]:
+    fpath = _resolve_under(upload_dir, filename)
+    cache_path = _cache_path(upload_dir, filename)
+    if not os.path.exists(fpath) or not os.path.exists(cache_path):
+        return None
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            cache = json.load(f)
+        if cache.get("meta") != _file_cache_meta(fpath, filename):
+            return None
+        return cache
+    except Exception:
+        return None
+
+
+def _write_file_cache(upload_dir: str, filename: str, cache: dict) -> None:
+    cache_path = _cache_path(upload_dir, filename)
+    tmp_path = f"{cache_path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp_path, cache_path)
+    except Exception as exc:
+        logger.debug(f"OmniData cache write skipped for {filename}: {exc}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _delete_file_cache(upload_dir: str, filename: str) -> None:
+    try:
+        cache_path = _cache_path(upload_dir, filename)
+        if os.path.exists(cache_path):
+            os.remove(cache_path)
+    except OSError:
+        pass
+
+
+def _read_json_dataframe(path: str, nrows: int = 200):
     import pandas as pd
     try:
-        return pd.read_json(path, lines=True).head(200)
-    except ValueError:
-        return pd.read_json(path).head(200)
+        reader = pd.read_json(path, lines=True, chunksize=nrows)
+        return next(reader).head(nrows)
+    except (ValueError, StopIteration, TypeError):
+        return pd.read_json(path).head(nrows)
 
 
-def _preview_dataframe(df):
+def _preview_dataframe(df, row_limit: int = 200):
     rows = _rows_to_json_safe(df.to_dict(orient="records"))
     return {
         "columns": [str(col) for col in df.columns],
         "rows": rows,
         "shape": list(df.shape),
         "dtypes": {str(col): str(dtype) for col, dtype in df.dtypes.items()},
-        "message": f"前 {len(df)} 行" if len(df) < 200 else "前 200 行（完整数据请下载）",
+        "message": f"前 {len(df)} 行" if len(df) < row_limit else f"前 {row_limit} 行（完整数据请下载）",
     }
 
 
-def _describe_file_context(upload_dir: str, filename: str) -> str:
-    """Build a compact schema/sample block for CSV, Excel, JSON and SQLite files."""
-    fpath = _resolve_under(upload_dir, filename)
-    if not os.path.exists(fpath):
-        return f"文件: {filename}（不存在或已过期）"
+def _preview_xlsx_readonly(path: str, row_limit: int = 200) -> dict:
+    """Read a small XLSX preview with openpyxl read-only mode instead of full pandas parsing."""
+    from openpyxl import load_workbook
 
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        sheet = workbook.active
+        rows_iter = sheet.iter_rows(max_row=row_limit + 1, values_only=True)
+        header = next(rows_iter, None)
+        if header is None:
+            return {"columns": [], "rows": [], "shape": [0, 0], "dtypes": {}, "message": "空工作表"}
+
+        columns = [str(value).strip() if value not in (None, "") else f"column_{idx + 1}" for idx, value in enumerate(header)]
+        records = []
+        type_sets = {col: set() for col in columns}
+        for values in rows_iter:
+            record = {}
+            for idx, col in enumerate(columns):
+                value = values[idx] if idx < len(values) else None
+                safe_value = _json_safe_value(value)
+                record[col] = safe_value
+                if safe_value is not None:
+                    type_sets[col].add(type(safe_value).__name__)
+            records.append(record)
+
+        dtypes = {col: (next(iter(types)) if len(types) == 1 else "mixed") for col, types in type_sets.items()}
+        return {
+            "columns": columns,
+            "rows": records,
+            "shape": [len(records), len(columns)],
+            "dtypes": dtypes,
+            "message": f"工作表 {sheet.title} 前 {len(records)} 行" if len(records) < row_limit else f"工作表 {sheet.title} 前 {row_limit} 行（完整数据请下载）",
+        }
+    finally:
+        workbook.close()
+
+
+def _context_from_preview(filename: str, type_label: str, preview: dict) -> str:
+    columns = preview.get("columns") or []
+    rows = (preview.get("rows") or [])[:5]
+    sample = json.dumps(rows, ensure_ascii=False, default=str)
+    shape = preview.get("shape")
+    message = preview.get("message")
+    parts = [
+        f"文件: {filename}",
+        f"类型: {type_label}",
+        f"列: {columns}",
+    ]
+    if shape:
+        parts.append(f"预览形状: {shape}")
+    if message:
+        parts.append(f"说明: {message}")
+    parts.append(f"前{len(rows)}行样本(JSON):\n{sample}")
+    return _truncate_text("\n".join(parts), FILE_CONTEXT_CHAR_LIMIT)
+
+
+def _clean_pdf_metadata(metadata) -> dict:
+    result = {}
+    if not metadata:
+        return result
+    for key, value in dict(metadata).items():
+        clean_key = str(key).lstrip("/")
+        if value is None:
+            continue
+        result[clean_key] = _json_safe_value(str(value))
+    return result
+
+
+def _normalize_pdf_text(text: str) -> str:
+    text = (text or "").replace("\x00", "")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _extract_pdf_with_pymupdf(path: str, max_pages: int, max_chars: int) -> dict:
+    import fitz
+
+    doc = fitz.open(path)
+    try:
+        if doc.needs_pass:
+            if not doc.authenticate(""):
+                raise ValueError("PDF 已加密，无法读取文本")
+
+        page_count = doc.page_count
+        pages_to_read = min(max_pages, page_count)
+        page_texts = []
+        total_chars = 0
+        truncated = page_count > max_pages
+        pages_read = 0
+
+        for page_index in range(pages_to_read):
+            pages_read += 1
+            page = doc.load_page(page_index)
+            page_text = _normalize_pdf_text(page.get_text("text", sort=True))
+            if not page_text:
+                continue
+            remaining = max_chars - total_chars
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(page_text) > remaining:
+                page_text = page_text[:remaining]
+                truncated = True
+            total_chars += len(page_text)
+            page_texts.append(page_text)
+
+        return {
+            "text": "\n\n".join(page_texts),
+            "page_count": page_count,
+            "pages_read": pages_read,
+            "metadata": doc.metadata or {},
+            "truncated": truncated,
+            "engine": "PyMuPDF",
+        }
+    finally:
+        doc.close()
+
+
+def _extract_pdf_with_pypdf(path: str, max_pages: int, max_chars: int) -> dict:
+    from pypdf import PdfReader
+
+    reader = PdfReader(path, strict=False)
+    if reader.is_encrypted:
+        try:
+            reader.decrypt("")
+        except Exception as exc:
+            raise ValueError("PDF 已加密，无法读取文本") from exc
+        if reader.is_encrypted:
+            raise ValueError("PDF 已加密，无法读取文本")
+
+    page_count = len(reader.pages)
+    page_texts = []
+    total_chars = 0
+    pages_read = 0
+    truncated = page_count > max_pages
+
+    for page in reader.pages[:max_pages]:
+        pages_read += 1
+        try:
+            page_text = _normalize_pdf_text(page.extract_text() or "")
+        except Exception:
+            page_text = ""
+        if not page_text:
+            continue
+        remaining = max_chars - total_chars
+        if remaining <= 0:
+            truncated = True
+            break
+        if len(page_text) > remaining:
+            page_text = page_text[:remaining]
+            truncated = True
+        total_chars += len(page_text)
+        page_texts.append(page_text)
+
+    return {
+        "text": "\n\n".join(page_texts),
+        "page_count": page_count,
+        "pages_read": pages_read,
+        "metadata": _clean_pdf_metadata(reader.metadata),
+        "truncated": truncated,
+        "engine": "pypdf",
+    }
+
+
+def _extract_pdf_preview(path: str, filename: str) -> dict:
+    max_pages = max(1, min(30, PDF_MAX_PAGES))
+    max_chars = max(1000, PDF_MAX_CHARS)
+    try:
+        extracted = _extract_pdf_with_pymupdf(path, max_pages, max_chars)
+    except ImportError:
+        extracted = _extract_pdf_with_pypdf(path, max_pages, max_chars)
+
+    text = extracted.get("text") or ""
+    page_count = int(extracted.get("page_count") or 0)
+    pages_read = int(extracted.get("pages_read") or 0)
+    truncated = bool(extracted.get("truncated"))
+    if not text.strip():
+        message = "未提取到文本；该 PDF 可能是扫描件或图片型文档，首版暂不支持 OCR。"
+    else:
+        message = f"PDF 共 {page_count} 页，预览仅读取前 {pages_read} 页、提取 {len(text)} 字符"
+        if page_count > max_pages:
+            message += "（PDF 预览最多读取前 30 页）"
+        elif truncated:
+            message += "（已截断）"
+
+    return {
+        "kind": "pdf",
+        "columns": [],
+        "rows": [],
+        "shape": None,
+        "dtypes": {},
+        "text": _truncate_text(text, PDF_PREVIEW_CHARS),
+        "pageCount": page_count,
+        "pagesRead": pages_read,
+        "metadata": _clean_pdf_metadata(extracted.get("metadata")),
+        "truncated": truncated or len(text) > PDF_PREVIEW_CHARS,
+        "message": message,
+    }
+
+
+def _context_from_pdf_preview(filename: str, preview: dict) -> str:
+    metadata = preview.get("metadata") or {}
+    parts = [
+        f"文件: {filename}",
+        "类型: PDF 文档",
+        f"页数: {preview.get('pageCount', 0)}，已读取页数: {preview.get('pagesRead', 0)}",
+    ]
+    if metadata:
+        parts.append(f"元数据: {json.dumps(metadata, ensure_ascii=False, default=str)[:800]}")
+    if preview.get("message"):
+        parts.append(f"说明: {preview['message']}")
+    text = preview.get("text") or ""
+    parts.append("文本片段:\n" + (text if text.strip() else "（未提取到可用文本）"))
+    return _truncate_text("\n".join(parts), FILE_CONTEXT_CHAR_LIMIT)
+
+
+def _build_file_cache(upload_dir: str, filename: str) -> dict:
+    fpath = _resolve_under(upload_dir, filename)
     ext = os.path.splitext(filename)[1].lower()
+    meta = _file_cache_meta(fpath, filename)
+    cache = {"meta": meta, "created_at": time.time(), "preview": None, "context": ""}
+    row_limit = 200
+
     try:
         import pandas as pd
+
         if ext == ".csv":
-            df = pd.read_csv(fpath, nrows=5)
-            return f"文件: {filename}\n类型: CSV\n列: {list(df.columns)}\n前5行:\n{df.to_string()}"
-        if ext in (".xlsx", ".xls"):
-            df = pd.read_excel(fpath, nrows=5)
-            return f"文件: {filename}\n类型: Excel\n列: {list(df.columns)}\n前5行:\n{df.to_string()}"
-        if ext == ".json":
-            df = _read_json_dataframe(fpath).head(5)
-            return f"文件: {filename}\n类型: JSON\n列: {list(df.columns)}\n前5行:\n{df.to_string()}"
-        if ext in (".sqlite", ".db"):
+            df = pd.read_csv(fpath, nrows=row_limit)
+            preview = _preview_dataframe(df, row_limit=row_limit)
+            type_label = "CSV"
+        elif ext == ".xlsx":
+            preview = _preview_xlsx_readonly(fpath, row_limit=row_limit)
+            type_label = "Excel"
+        elif ext == ".xls":
+            df = pd.read_excel(fpath, nrows=row_limit)
+            preview = _preview_dataframe(df, row_limit=row_limit)
+            type_label = "Excel"
+        elif ext == ".json":
+            df = _read_json_dataframe(fpath, nrows=row_limit)
+            preview = _preview_dataframe(df, row_limit=row_limit)
+            type_label = "JSON"
+        elif ext in (".sqlite", ".db"):
             import sqlite3
             conn = sqlite3.connect(fpath)
             try:
                 tables = pd.read_sql("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name", conn)
                 if tables.empty:
-                    return f"文件: {filename}\n类型: SQLite\n数据库中没有表"
-                parts = [f"文件: {filename}", "类型: SQLite", f"表: {tables['name'].tolist()}"]
-                for table in tables["name"].tolist()[:3]:
-                    df = pd.read_sql(f'SELECT * FROM "{table}" LIMIT 5', conn)
-                    parts.append(f"表 {table} 列: {list(df.columns)}\n前5行:\n{df.to_string()}")
-                return "\n".join(parts)
+                    preview = {"columns": [], "rows": [], "shape": [0, 0], "dtypes": {}, "message": "数据库中没有表"}
+                    type_label = "SQLite"
+                else:
+                    first_table = tables.iloc[0]["name"]
+                    df = pd.read_sql(f'SELECT * FROM "{first_table}" LIMIT {row_limit}', conn)
+                    preview = _preview_dataframe(df, row_limit=row_limit)
+                    preview["message"] = f"表 {first_table} 前 {len(df)} 行；表列表：{tables['name'].tolist()}"
+                    type_label = f"SQLite（首表 {first_table}）"
             finally:
                 conn.close()
-    except Exception as exc:
-        return f"文件: {filename}（读取失败: {exc}）"
+        elif ext == ".pdf":
+            preview = _extract_pdf_preview(fpath, filename)
+            type_label = "PDF"
+        else:
+            preview = {"columns": [], "rows": [], "shape": None, "dtypes": {}, "message": f"不支持预览 {ext} 文件，可直接下载"}
+            type_label = ext or "未知"
 
-    return f"文件: {filename}（暂不支持读取 {ext} 上下文）"
+        cache["preview"] = preview
+        cache["context"] = _context_from_pdf_preview(filename, preview) if ext == ".pdf" else _context_from_preview(filename, type_label, preview)
+    except Exception as exc:
+        error = str(exc)
+        cache["error"] = error
+        cache["preview"] = {"columns": [], "rows": [], "shape": None, "dtypes": {}, "message": f"预览失败: {error}"}
+        cache["context"] = f"文件: {filename}（读取失败: {error}）"
+
+    return cache
+
+
+def _get_file_cache(upload_dir: str, filename: str) -> dict:
+    cache = _load_file_cache(upload_dir, filename)
+    if cache:
+        return cache
+    cache = _build_file_cache(upload_dir, filename)
+    _write_file_cache(upload_dir, filename, cache)
+    return cache
+
+
+def _describe_file_context(upload_dir: str, filename: str) -> str:
+    """Build a compact schema/sample/text block for supported files."""
+    fpath = _resolve_under(upload_dir, filename)
+    if not os.path.exists(fpath):
+        return f"文件: {filename}（不存在或已过期）"
+    if os.path.splitext(filename)[1].lower() in ALLOWED_EXTENSIONS:
+        return _get_file_cache(upload_dir, filename).get("context") or f"文件: {filename}（没有可用上下文）"
+    return f"文件: {filename}（暂不支持读取上下文）"
 
 
 def _schema_instruction(upload_dir: str, filename: str) -> str:
@@ -166,6 +511,8 @@ def _schema_instruction(upload_dir: str, filename: str) -> str:
         return f"- '{filename}' → 推荐读取: df = load_data('{filename}')"
     if ext in (".sqlite", ".db"):
         return f"- '{filename}' → 推荐读取: tables = list_sqlite_tables('{filename}'); df = load_data('{filename}', table=tables[0])"
+    if ext == ".pdf":
+        return f"- '{filename}' → 推荐读取: doc = load_pdf('{filename}'); text = doc['text']"
     return f"- '{filename}' → 不支持的扩展名 {ext}"
 
 
@@ -198,11 +545,38 @@ async def upload_file(
         save_name = f"{name_stem}_{uuid.uuid4().hex[:4]}{ext}"
         save_path = _resolve_under(upload_dir, save_name)
 
-    content = await file.read()
-    with open(save_path, "wb") as f:
-        f.write(content)
-    logger.info(f"  [Omni] 用户 {current_user.id} 上传: {save_name} ({len(content)/1024/1024:.1f}MB)")
-    return {"message": "上传成功", "filename": save_name}
+    started = time.perf_counter()
+    total_size = 0
+    tmp_name = f".{save_name}.{uuid.uuid4().hex[:8]}.uploading"
+    tmp_path = _resolve_under(upload_dir, tmp_name)
+
+    try:
+        with open(tmp_path, "wb") as f:
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail=f"文件过大，最大支持 {MAX_UPLOAD_BYTES // 1024 // 1024}MB")
+                f.write(chunk)
+        os.replace(tmp_path, save_path)
+        _delete_file_cache(upload_dir, save_name)
+    except HTTPException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+    except Exception as exc:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        logger.error(f"OmniData upload failed for user {current_user.id}: {exc}")
+        raise HTTPException(status_code=500, detail="上传失败，请稍后重试") from exc
+    finally:
+        await file.close()
+
+    elapsed = time.perf_counter() - started
+    logger.info(f"  [Omni] 用户 {current_user.id} 上传: {save_name} ({total_size/1024/1024:.1f}MB, {elapsed:.2f}s)")
+    return {"message": "上传成功", "filename": save_name, "size": total_size}
 
 
 @router.get("/files")
@@ -211,6 +585,8 @@ def list_files(current_user: User = Depends(get_user_from_token)):
     upload_dir = get_user_upload_dir(current_user.id)
     files = []
     for f in sorted(os.listdir(upload_dir)):
+        if f.startswith(".") or f.endswith(".uploading"):
+            continue
         fpath = os.path.join(upload_dir, f)
         if os.path.isfile(fpath):
             ext = os.path.splitext(f)[1].lower()
@@ -233,6 +609,7 @@ def delete_file(
     if not os.path.exists(safe_path):
         raise HTTPException(status_code=404, detail="文件不存在")
     os.remove(safe_path)
+    _delete_file_cache(upload_dir, filename)
     return {"message": "删除成功"}
 
 
@@ -241,16 +618,29 @@ def preview_file(
     filename: str,
     current_user: User = Depends(get_user_from_token),
 ):
-    """预览文件内容，支持上传文件（CSV/XLSX/SQLite/DB/JSON）和生成文件（PNG/CSV/JSON）"""
+    """预览文件内容，支持上传文件（CSV/XLSX/SQLite/DB/JSON/PDF）和生成文件（PNG/CSV/JSON）"""
     upload_dir = get_user_upload_dir(current_user.id)
     fpath = _resolve_under(upload_dir, filename)
-    if not os.path.exists(fpath):
+    is_upload_file = os.path.exists(fpath)
+    if not is_upload_file:
         gen_dir = get_user_generated_dir(current_user.id)
         fpath = _resolve_under(gen_dir, filename)
         if not os.path.exists(fpath):
             raise HTTPException(status_code=404, detail="文件不存在")
 
     ext = os.path.splitext(filename)[1].lower()
+    if is_upload_file and ext == ".pdf":
+        return {
+            "kind": "pdf",
+            "columns": [],
+            "rows": [],
+            "shape": None,
+            "dtypes": {},
+            "downloadUrl": f"/api/omni/download/{filename}",
+            "message": "PDF 预览使用浏览器内置阅读器，不抽取文本。",
+        }
+    if is_upload_file and ext in ALLOWED_EXTENSIONS:
+        return _get_file_cache(upload_dir, filename).get("preview") or {"columns": [], "rows": [], "message": "暂无预览"}
     if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"):
         download_url = f"/api/omni/generated/{filename}"
         return {
@@ -288,6 +678,24 @@ def preview_file(
         return {"columns": [], "rows": [], "message": f"预览失败: {e}"}
 
 
+@router.get("/download/{filename:path}")
+def download_uploaded_file(
+    filename: str,
+    current_user: User = Depends(get_user_from_token),
+):
+    """下载/预览当前用户上传的原始文件。"""
+    upload_dir = get_user_upload_dir(current_user.id)
+    fpath = _resolve_under(upload_dir, filename)
+    if not os.path.exists(fpath) or not os.path.isfile(fpath):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="不支持下载的文件类型")
+    if ext == ".pdf":
+        return FileResponse(fpath, media_type="application/pdf", filename=filename, content_disposition_type="inline")
+    return FileResponse(fpath, media_type="application/octet-stream", filename=filename)
+
+
 @router.post("/execute")
 async def execute_code_endpoint(
     req: ExecuteRequest,
@@ -304,12 +712,157 @@ def _sse_message(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def analyze_stream_generator(req: AnalyzeRequest, user_id: int):
+def _format_omni_history(history: list[dict]) -> str:
+    """Format recent Workspace history as a short-term memory block."""
+    if not history:
+        return ""
+
+    lines = []
+    for item in history[-6:]:
+        role = "用户" if item.get("role") == "user" else "助手"
+        text = item.get("query") or item.get("insights") or ""
+        text = _truncate_text(str(text).strip(), 900)
+        if not text:
+            continue
+        lines.append(f"[{role}] {text}")
+    return "\n".join(lines)
+
+
+def _list_recent_generated_files(user_id: int, limit: int = 10) -> list[dict]:
+    """List recent generated artifacts for workspace state memory."""
+    gen_dir = get_user_generated_dir(user_id)
+    items = []
+    for filename in os.listdir(gen_dir):
+        fpath = os.path.join(gen_dir, filename)
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            stat = os.stat(fpath)
+        except OSError:
+            continue
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in {".csv", ".xlsx", ".xls", ".json", ".md", ".txt", ".png", ".jpg", ".jpeg", ".webp"}:
+            continue
+        items.append({
+            "filename": filename,
+            "size": stat.st_size,
+            "mtime": stat.st_mtime,
+        })
+    items.sort(key=lambda item: item["mtime"], reverse=True)
+    return items[:limit]
+
+
+def _build_omni_memory_block(history: list[dict], generated_files: list[dict], selected_files: list[str]) -> str:
+    """Build layered memory for OmniData prompts."""
+    history_text = _format_omni_history(history)
+    generated_text = "\n".join(
+        f"- {item['filename']}（{max(1, item['size'] // 1024)} KB）"
+        for item in generated_files
+    )
+    selected_text = ", ".join(selected_files) if selected_files else "本轮未选择文件"
+
+    parts = [
+        "【Workspace 上下文管理】",
+        "上下文优先级：当前用户请求 > 当前选中文件 > 最近对话 > 最近生成文件 > 知识库。历史上下文只用于消解“刚才/继续/上一次”等指代，不要覆盖当前明确要求。",
+        f"当前选中文件：{selected_text}",
+    ]
+    if generated_text:
+        parts.append("最近可复用的生成文件（如用户说“刚才生成的表/图/文件”，优先从这里选择）：\n" + generated_text)
+    if history_text:
+        parts.append("最近对话窗口（短期记忆）：\n" + history_text)
+    return _truncate_text("\n\n".join(parts), 5000)
+
+
+def _build_omni_history_result(mode: str, output_type: str, success: bool, report_text: str, exec_result: dict) -> dict:
+    """Convert an OmniData turn into the existing chat history result shape."""
+    return {
+        "success": success,
+        "message": "OmniData 分析完成" if success else "OmniData 分析失败",
+        "data": {
+            "intent": f"omni:{mode}:{output_type}",
+            "sql_query": None,
+            "sql_error": (exec_result.get("stderr") or exec_result.get("error")) if not success else None,
+        },
+        "charts": [],
+        "insights": _truncate_text(report_text or exec_result.get("stdout") or "", 12000),
+    }
+
+
+def _build_auto_chart_fallback_code(filename: str) -> str:
+    """Build a conservative fallback chart when the LLM skipped visualization in auto mode."""
+    safe_filename = json.dumps(filename, ensure_ascii=False)
+    return f'''
+import os
+import pandas as pd
+import matplotlib.pyplot as plt
+
+try:
+    df = load_data({safe_filename})
+    if df.empty:
+        print("[AutoChart] 数据为空，跳过自动图表。")
+    else:
+        numeric_cols = df.select_dtypes(include="number").columns.tolist()
+        object_cols = [c for c in df.columns if c not in numeric_cols]
+        date_col = None
+        for col in df.columns:
+            parsed = pd.to_datetime(df[col], errors="coerce")
+            if parsed.notna().sum() >= max(3, int(len(df) * 0.5)):
+                date_col = col
+                df["__auto_date__"] = parsed
+                break
+
+        fig, ax = plt.subplots(figsize=(10, 5))
+        title = "自动生成图表"
+        if date_col and numeric_cols:
+            value_col = numeric_cols[0]
+            trend = df.dropna(subset=["__auto_date__"]).copy()
+            trend["__period__"] = trend["__auto_date__"].dt.to_period("M").astype(str)
+            series = trend.groupby("__period__")[value_col].sum().sort_index().tail(12)
+            series.plot(kind="line", marker="o", ax=ax)
+            title = f"图1：{{value_col}} 月度趋势"
+            ax.set_xlabel("月份")
+            ax.set_ylabel(value_col)
+        elif object_cols and numeric_cols:
+            category_col = object_cols[0]
+            value_col = numeric_cols[0]
+            grouped = df.groupby(category_col)[value_col].sum().sort_values(ascending=False).head(10)
+            grouped.plot(kind="bar", ax=ax)
+            title = f"图1：按{{category_col}}对比{{value_col}} Top 10"
+            ax.set_xlabel(category_col)
+            ax.set_ylabel(value_col)
+            plt.xticks(rotation=30, ha="right")
+        elif numeric_cols:
+            value_col = numeric_cols[0]
+            df[value_col].dropna().head(5000).plot(kind="hist", bins=20, ax=ax)
+            title = f"图1：{{value_col}} 分布"
+            ax.set_xlabel(value_col)
+            ax.set_ylabel("频数")
+        else:
+            counts = df.iloc[:, 0].astype(str).value_counts().head(10)
+            counts.plot(kind="bar", ax=ax)
+            title = f"图1：{{df.columns[0]}} 频数 Top 10"
+            ax.set_xlabel(df.columns[0])
+            ax.set_ylabel("频数")
+            plt.xticks(rotation=30, ha="right")
+
+        ax.set_title(title)
+        ax.grid(axis="y", alpha=0.25)
+        plt.tight_layout()
+        plt.savefig(os.path.join(GENERATED_DIR, "auto_chart_summary.png"))
+        print(f"[AutoChart] 模型未生成图表，系统已补充：{{title}}。")
+except Exception as exc:
+    print(f"[AutoChart] 自动补图失败：{{exc}}")
+'''
+
+
+async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id: Optional[str] = None, history: Optional[list[dict]] = None):
     """Agent 流式分析：Understand → Execute → Report（用户隔离）"""
     try:
         llm = get_llm()
         upload_dir = get_user_upload_dir(user_id)
         get_user_generated_dir(user_id)
+        history = history or []
+        yield _sse_message({"type": "session", "session_id": session_id})
 
         selected_files = []
         for fn in req.files:
@@ -328,11 +881,23 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int):
             output_type = "auto"
 
         # Stage 0: File context
-        file_contexts = [_describe_file_context(upload_dir, fn) for fn in selected_files]
+        yield _sse_message({"type": "status", "stage": "understand", "message": "📥 已接收任务，正在读取文件结构..."})
+        file_contexts = []
+        context_started = time.perf_counter()
+        for fn in selected_files:
+            file_started = time.perf_counter()
+            context = _describe_file_context(upload_dir, fn)
+            file_contexts.append(_truncate_text(context, FILE_CONTEXT_CHAR_LIMIT))
+            logger.info(f"  [Omni] 文件上下文 {fn}: {time.perf_counter() - file_started:.2f}s")
+        if selected_files:
+            logger.info(f"  [Omni] 用户 {user_id} 读取 {len(selected_files)} 个文件上下文耗时 {time.perf_counter() - context_started:.2f}s")
         file_block = "\n\n---\n\n".join(file_contexts) if file_contexts else "本次任务未选择文件。"
+        file_block = _truncate_text(file_block, FILE_BLOCK_CHAR_LIMIT)
+        generated_context_files = _list_recent_generated_files(user_id)
+        memory_block = _build_omni_memory_block(history, generated_context_files, selected_files)
 
         # ── Stage 1: Understand & Generate Code ──
-        yield _sse_message({"type": "status", "stage": "understand", "message": "📖 正在理解数据并生成分析代码..."})
+        yield _sse_message({"type": "status", "stage": "understand", "message": "📖 正在理解数据分析需求..."})
 
         schema_details = [_schema_instruction(upload_dir, fn) for fn in selected_files]
         schema_block = "\n".join(schema_details) if schema_details else "# 本次任务无文件数据"
@@ -360,14 +925,64 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int):
             logger.warning(f"OmniData RAG 检索失败（非致命）: {rag_exc}")
             rag_context = ""
 
+        requires_code = mode == "transform" or output_type in {"chart", "table", "file"}
+        if output_type == "auto" and mode == "analysis":
+            intent_prompt = f"""请判断用户这次请求是否必须执行 Python 代码。
+
+用户问题：{req.query}
+已选文件：{selected_files}
+文件上下文：
+{file_block}
+
+如果用户要求计算统计结果、生成图表、生成表格、保存文件、清洗转换数据、基于完整数据做聚合分析，则需要代码。
+如果用户让你“分析数据/找趋势/做对比/看分布/找异常/给业务洞察”，且已选择数据文件，通常需要代码，即使用户没有明确说“生成图表”。
+如果用户只是询问字段含义、数据能分析什么、如何提问、解释文件结构、给建议或聊天，则不需要代码。
+
+只输出 JSON：{{"requires_code": true/false, "reason": "简短原因"}}
+"""
+            try:
+                intent_resp = llm.invoke([
+                    {"role": "system", "content": "你是数据分析任务路由器，只输出合法 JSON。"},
+                    {"role": "user", "content": intent_prompt},
+                ])
+                intent_text = intent_resp.content if hasattr(intent_resp, 'content') else str(intent_resp)
+                intent_text = intent_text.replace("```json", "").replace("```", "").strip()
+                intent = json.loads(intent_text)
+                requires_code = bool(intent.get("requires_code", False))
+                logger.info(f"  [Omni] requires_code={requires_code}: {intent.get('reason', '')}")
+            except Exception as intent_exc:
+                logger.warning(f"OmniData intent classification failed; defaulting to code path: {intent_exc}")
+                requires_code = True
+
+        auto_chart_required = (
+            requires_code
+            and output_type == "auto"
+            and mode == "analysis"
+            and bool(selected_files)
+        )
+        auto_chart_instruction = """
+- 本次自动判断结果：需要生成图表。虽然用户没有明确说“生成图表”，但这是数据分析任务，至少保存 1 张、最多 3 张最能支撑结论的 PNG 图表到 GENERATED_DIR。
+- 最终报告必须引用这些图表，例如“图1 展示……”，并在图表引用附近解释图中结论。
+""" if auto_chart_required else """
+- 本次自动判断结果：只有当图表能明显增强表达时才生成；如果不生成图表，必须说明原因。
+"""
+
+        if requires_code:
+            yield _sse_message({"type": "status", "stage": "understand", "message": "正在生成可执行分析代码..."})
+
         code_gen_prompt = f"""你是一个精通 Python 数据分析的数据科学家，正在驱动一个自动化数据工作台。
 
 ## 任务配置
 {mode_instruction}
 - 输出目标：{output_type} — {output_instruction}
+- 自动可视化策略：当输出目标为 auto 且任务包含趋势、对比、分布、构成、排名、异常、相关性、业务表现等分析时，你需要自行判断是否生成图表；只要图表能让结论更清楚，就应生成 1-3 张最合适的 PNG 图表，不需要用户明确要求“生成图表”。
+{auto_chart_instruction}
 
 ## 数据文件上下文
 {file_block}
+
+## Workspace 会话上下文
+{memory_block}
 
 ## 用户问题
 {req.query}
@@ -375,29 +990,47 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int):
 ## 知识库检索上下文
 {rag_context or '未命中额外知识库内容；请基于数据文件上下文完成分析。'}
 
+## 自动图表选择模板
+- 时间字段/月份/日期趋势 → 折线图 line；如果强调累计或规模变化，可用面积图 area。
+- 类别对比/Top N/渠道、地区、品类表现 → 柱状图 bar，默认 Top 10/Top 15。
+- 占比构成且类别 ≤ 7 → 饼图 pie；类别过多时先合并“其他”或改柱状图。
+- 两个数值变量关系 → 散点图 scatter。
+- 星期×小时、地区×品类等二维交叉强度 → 热力图 heatmap。
+- 转化环节/漏斗过程 → 漏斗图 funnel。
+- 多指标综合对比 → 雷达图 radar。
+- 层级占比 → 矩形树图 treemap。
+- 如果任务没有明显可视化价值，才只输出文字报告。
+- 多个关键结论需要不同视角时，可以生成 2-3 张图；每张图必须文件名语义清晰，并在最终报告中用“图1/图2/图3”逐一解释。
+
 ## 数据读取方式
 执行环境中已经预定义：
 - `UPLOAD_DIR`：用户上传文件目录
 - `GENERATED_DIR`：结果文件保存目录
 - `plt`：已配置 Agg 后端和中文字体的 matplotlib.pyplot
 - `load_data(filename, table=None, **kwargs)`：自动读取 CSV / Excel / JSON / SQLite 首张表或指定表
+- `load_pdf(filename, max_pages=20, max_chars=20000)`：读取文本型 PDF，返回包含 text/page_count/pages_read/metadata/truncated 的 dict
 - `list_sqlite_tables(filename)`：列出 SQLite 数据库表名
+- 读取最近生成文件时，可使用 `pd.read_csv(os.path.join(GENERATED_DIR, "文件名.csv"))`、`pd.read_excel(...)` 或 `pd.read_json(...)`；生成文件不在 `UPLOAD_DIR` 中。
 
 推荐读取语句：
 {schema_block}
 
 ## 强制规则
-1. 只使用 `load_data()` 或 `os.path.join(UPLOAD_DIR, filename)` 读取文件；禁止硬编码绝对路径。
-2. 所有产物必须保存到 `GENERATED_DIR`，例如 `plt.savefig(os.path.join(GENERATED_DIR, "chart.png"), dpi=150, bbox_inches="tight")` 或 `df.to_csv(os.path.join(GENERATED_DIR, "result.csv"), index=False)`。
-3. 图表只展示最重要的数据子集：Top 10/Top 15；类别太多要合并为“其他”。
-4. 读取数据后先处理缺失值、重复值、异常值和类型转换问题，避免绘图或聚合失败。
-5. 如果输出目标是 chart/table/file，必须实际生成对应文件。
-6. 回答内容中绝对不要展示任何 Python 代码；Python 代码必须放在最后单独的 `<python_code_block>` 标签内。
-7. 代码必须完整可执行，包含必要 import，但不要覆盖 `UPLOAD_DIR`、`GENERATED_DIR`、`plt`、`load_data`。
-8. 服务器资源有限（4核4G）：禁止 multiprocessing/joblib 并行、禁止网络请求、禁止递归/暴力嵌套循环处理大表。
-9. 默认使用 `load_data("文件名", max_rows=100000)` 读取；如需精确聚合，优先用 groupby/向量化，避免把整表 print 出来。
-10. 图表最多生成 3 张，figsize 不超过 (10, 6)，dpi 不超过 120；画图前必须先聚合/采样，严禁对几十万点直接散点绘图。
-11. stdout 只输出关键摘要，不要 print(df) 或 print 大数组；结果明细应保存为 CSV。
+1. 本次是否需要执行代码：{requires_code}。
+2. 如果不需要执行代码，只输出面向用户的中文说明/建议/字段解读，不要输出 `<python_code_block>`，不要编造实际计算结果。
+3. 如果需要执行代码，表格/数据库使用 `load_data()`，PDF 使用 `load_pdf()`，必要时才使用 `os.path.join(UPLOAD_DIR, filename)`；禁止硬编码绝对路径。
+4. 如果需要执行代码，所有产物必须保存到 `GENERATED_DIR`，例如 `plt.savefig(os.path.join(GENERATED_DIR, "chart.png"), dpi=150, bbox_inches="tight")` 或 `df.to_csv(os.path.join(GENERATED_DIR, "result.csv"), index=False)`。
+5. 图表只展示最重要的数据子集：Top 10/Top 15；类别太多要合并为“其他”。
+6. 读取数据后先处理缺失值、重复值、异常值和类型转换问题，避免绘图或聚合失败。
+7. 如果输出目标是 chart/table/file，必须实际生成对应文件；如果输出目标是 auto 且图表有助于表达结论，也必须保存 PNG 图表到 GENERATED_DIR。生成多张图时必须分别保存为语义化文件名，例如 channel_sales.png、monthly_trend.png。
+8. 回答内容中绝对不要展示任何 Python 代码；需要执行代码时，Python 代码必须放在最后单独的 `<python_code_block>` 标签内。
+9. 代码必须完整可执行，包含必要 import，但不要覆盖 `UPLOAD_DIR`、`GENERATED_DIR`、`plt`、`load_data`、`load_pdf`。
+10. 服务器资源有限（4核4G）：禁止 multiprocessing/joblib 并行、禁止网络请求、禁止递归/暴力嵌套循环处理大表。
+11. 默认使用 `load_data("文件名")` 读取受控行数；大 Excel 会按服务端上限抽样读取。如需全量精确聚合，建议用户转 CSV/SQLite 或缩小文件后再分析。
+12. 图表最多生成 3 张，figsize 不超过 (10, 6)，dpi 不超过 120；画图前必须先聚合/采样，严禁对几十万点直接散点绘图。
+13. stdout 只输出关键摘要，不要 print(df) 或 print 大数组；结果明细应保存为 CSV。
+14. PDF 适合摘要、要点提取、条款/指标查找和跨文档对比；如果 PDF 无可提取文本，请说明它可能是扫描件，需要 OCR。
+15. 最终报告必须图文/表文自洽：正文提到“图1/图2/图3”时，紧接着解释该图展示什么、关键结论是什么；需要展示小型结果表时，直接在正文中输出 Markdown 表格，不要只说“如下表”却不展示表格。
 
 ## 回答结构
 ### 数据分析结果与业务洞察
@@ -425,18 +1058,72 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int):
             collected = resp.content if hasattr(resp, 'content') else str(resp)
 
         code_to_execute = _extract_python_code(collected)
+
+        if requires_code and not code_to_execute:
+            logger.warning("OmniData code generation returned no executable code; requesting code-only fallback")
+            yield _sse_message({"type": "status", "stage": "understand", "message": "正在补全可执行分析代码..."})
+            code_only_prompt = f"""上一次回复没有包含可执行 Python 代码。请重新生成完整可执行代码。
+
+用户问题：{req.query}
+任务模式：{mode}
+输出目标：{output_type}
+
+数据文件上下文：
+{file_block}
+
+推荐读取语句：
+{schema_block}
+
+硬性要求：
+1. 只在 `<python_code_block>` 和 `</python_code_block>` 标签中返回完整 Python 代码，不要输出任何解释。
+2. 表格/数据库使用 `load_data(...)` 读取文件，PDF 使用 `load_pdf(...)`，不要硬编码绝对路径。
+3. 所有生成文件保存到 `GENERATED_DIR`。
+4. 代码必须包含必要 import，但不要覆盖 `UPLOAD_DIR`、`GENERATED_DIR`、`plt`、`load_data`、`load_pdf`。
+5. 服务器资源有限，先聚合或采样再绘图，图表最多 3 张。
+6. stdout 只输出关键摘要，不要 print 大表。
+"""
+            try:
+                code_only_resp = llm.invoke([
+                    {"role": "system", "content": "你是严谨的 Python 数据分析代码生成器。必须只返回指定标签包裹的可执行代码。"},
+                    {"role": "user", "content": code_only_prompt},
+                ])
+                code_only_text = code_only_resp.content if hasattr(code_only_resp, 'content') else str(code_only_resp)
+                fallback_code = _extract_python_code(code_only_text)
+                if fallback_code:
+                    collected = f"{collected}\n\n{code_only_text}"
+                    code_to_execute = fallback_code
+            except Exception as fallback_exc:
+                logger.warning(f"OmniData code-only fallback failed: {fallback_exc}")
+
         display_content = re.sub(r"<python_code_block>.*?</python_code_block>", "", collected, flags=re.DOTALL).strip()
         display_content = re.sub(r"```(?:python|py)?\n.*?```", "", display_content, flags=re.DOTALL | re.IGNORECASE).strip()
         # 代码生成阶段的自然语言初稿只用于技术详情和最终报告参考，不直接展示到对话正文，避免和最终报告重复。
         yield _sse_message({"type": "stage", "stage": "understand", "draft_content": display_content, "executable_code": code_to_execute})
 
         # ── Stage 2: Execute ──
-        yield _sse_message({"type": "status", "stage": "execute", "message": "⚡ 正在执行分析代码..."})
+        if requires_code:
+            yield _sse_message({"type": "status", "stage": "execute", "message": "⚡ 正在执行分析代码..."})
 
-        if code_to_execute:
-            exec_result = execute_code(code_to_execute, user_id=user_id)
+            if code_to_execute:
+                exec_result = execute_code(code_to_execute, user_id=user_id)
+            else:
+                exec_result = {"success": False, "stdout": "", "stderr": "模型没有生成可执行 Python 代码", "plots": [], "generated_files": []}
         else:
-            exec_result = {"success": False, "stdout": "", "stderr": "模型没有生成可执行 Python 代码", "plots": [], "generated_files": []}
+            yield _sse_message({"type": "status", "stage": "execute", "message": "本次问题不需要执行代码，已跳过代码运行。"})
+            exec_result = {"success": True, "stdout": "本次问题不需要执行 Python 代码。", "stderr": "", "plots": [], "generated_files": []}
+
+        if (
+            auto_chart_required
+            and exec_result.get("success")
+            and not exec_result.get("plots")
+            and selected_files
+        ):
+            fallback_chart_code = _build_auto_chart_fallback_code(selected_files[0])
+            fallback_result = execute_code(fallback_chart_code, user_id=user_id)
+            if fallback_result.get("success") and fallback_result.get("plots"):
+                exec_result["plots"] = (exec_result.get("plots") or []) + fallback_result.get("plots", [])
+                exec_result["generated_files"] = (exec_result.get("generated_files") or []) + fallback_result.get("generated_files", [])
+                exec_result["stdout"] = "\n".join(filter(None, [exec_result.get("stdout", ""), fallback_result.get("stdout", "")]))
 
         # One-shot self-healing: if generated code fails, ask the LLM to repair and retry once.
         repaired = False
@@ -462,7 +1149,7 @@ stdout:
 stderr:
 {exec_result.get('stderr', '')[:3000]}
 
-要求：保留原分析目标；禁止硬编码绝对路径；产物保存到 GENERATED_DIR；使用 load_data(..., max_rows=100000)；不要 print 大表；图表最多 3 张且先聚合/采样。"""
+要求：保留原分析目标；禁止硬编码绝对路径；产物保存到 GENERATED_DIR；表格/数据库使用 load_data(...)，PDF 使用 load_pdf(...)；不要 print 大表/全文；图表最多 3 张且先聚合/采样。"""
             try:
                 repair_resp = llm.invoke([
                     {"role": "system", "content": "你是严谨的 Python 调试专家。"},
@@ -495,6 +1182,7 @@ stderr:
         else:
             yield _sse_message({"type": "status", "stage": "report", "message": "⚠️ 代码执行出错，正在生成错误报告..."})
 
+        report_text = ""
         try:
             exec_stdout = exec_result.get("stdout", "")
             exec_stderr = exec_result.get("stderr", "")
@@ -506,6 +1194,7 @@ stderr:
 用户问题：{req.query}
 任务模式：{mode}
 输出目标：{output_type}
+是否需要执行代码：{requires_code}
 执行是否成功：{exec_result.get('success', False)}
 自动修复过代码：{repaired}
 生成文件：{generated_files or '无'}
@@ -522,7 +1211,10 @@ stderr:
 报告要求：
 - 只输出一份最终报告，不要重复输出“数据分析结果与业务洞察”等同一段内容。
 - 先给结论，再给依据。
+- 如果有生成图表，正文必须按“图1/图2/图3”逐一引用并解释关键发现，图表会被前端嵌入到对应文字段落附近。
+- 如果正文写“如下表/见下表”，必须紧接着输出 Markdown 表格。
 - 如果有生成文件，用列表说明文件名和用途。
+- 如果不需要执行代码，请直接基于文件上下文、用户问题和代码生成阶段初稿回答，不要把“未执行代码”描述成失败。
 - 如果失败，说明失败原因和用户可以怎么调整需求/数据。
 - 不要展示 Python 代码，也不要展示 <python_code_block> 标签。
 - 不要编造报告生成时间；如果需要写时间，只能写“报告生成日期：{today}”，否则不要写报告时间。"""
@@ -531,12 +1223,26 @@ stderr:
                 {"role": "user", "content": report_prompt},
             ])
             report_text = report_resp.content if hasattr(report_resp, 'content') else str(report_resp)
-            yield _sse_message({"type": "token", "text": "\n\n---\n\n### 📋 分析报告\n\n" + report_text})
+            yield _sse_message({"type": "token", "text": "\n\n---\n\n### 📋 分析报告\n\n" + report_text, "session_id": session_id})
         except Exception:
-            yield _sse_message({"type": "token", "text": "\n\n---\n\n分析执行完成。"})
+            report_text = "分析执行完成。"
+            yield _sse_message({"type": "token", "text": "\n\n---\n\n" + report_text, "session_id": session_id})
 
-        yield _sse_message({"type": "stage", "stage": "report", "generated_files": exec_result.get("generated_files", [])})
-        yield _sse_message({"type": "done"})
+        if session_id:
+            try:
+                history_result = _build_omni_history_result(
+                    mode,
+                    output_type,
+                    bool(exec_result.get("success")),
+                    report_text,
+                    exec_result,
+                )
+                append_assistant_message_by_session_id(user_id, session_id, history_result, is_error=not bool(exec_result.get("success")))
+            except Exception:
+                logger.warning("OmniData history save failed", exc_info=True)
+
+        yield _sse_message({"type": "stage", "stage": "report", "generated_files": exec_result.get("generated_files", []), "session_id": session_id})
+        yield _sse_message({"type": "done", "session_id": session_id})
 
     except Exception as e:
         logger.error(f"OmniData stream error: {e}", exc_info=True)
@@ -547,10 +1253,18 @@ stderr:
 async def analyze_stream(
     req: AnalyzeRequest,
     current_user: User = Depends(get_user_from_token),
+    chat_db: Session = Depends(get_chat_db),
 ):
     """Agent 端到端分析流（用户隔离）"""
+    if not req.query or not req.query.strip():
+        raise HTTPException(status_code=400, detail="分析需求不能为空")
+
+    session = get_or_create_session(chat_db, current_user.id, req.session_id, req.query)
+    history = load_recent_history(chat_db, current_user.id, session.id, limit=6)
+    append_user_message(chat_db, session, req.query)
+
     return StreamingResponse(
-        analyze_stream_generator(req, user_id=current_user.id),
+        analyze_stream_generator(req, user_id=current_user.id, session_id=session.id, history=history),
         media_type="text/event-stream",
     )
 

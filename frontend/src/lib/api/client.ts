@@ -1,6 +1,6 @@
 import axios from "axios";
 
-import { getApiBaseUrl } from "@/lib/config";
+import { getApiBaseUrl, getOmniUploadApiBaseUrlCandidates } from "@/lib/config";
 import { normalizeAnalyzeResponse } from "./normalize";
 import type { AnalyzeRequest, AnalyzeResponse, ChatSessionDetail, ChatSessionSummary, HealthResponse, LLMSettingsResponse, StreamEvent } from "./types";
 
@@ -207,14 +207,72 @@ export async function uploadAvatar(file: File) {
 
 // ──────────── OmniData Agent API ────────────
 
-export async function omniUploadFile(file: File, providedToken?: string) {
+const OMNI_UPLOAD_TIMEOUT_MS = 300_000;
+const OMNI_UPLOAD_PROBE_TIMEOUT_MS = 1_500;
+let cachedOmniUploadBaseUrl: string | null = null;
+
+function buildApiUrl(baseUrl: string, path: string) {
+  return baseUrl ? `${baseUrl}${path}` : path;
+}
+
+async function canReachOmniUploadBaseUrl(baseUrl: string) {
+  if (!baseUrl) return true;
+  try {
+    await axios.get(buildApiUrl(baseUrl, "/health"), { timeout: OMNI_UPLOAD_PROBE_TIMEOUT_MS });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function shouldFallbackUpload(error: unknown) {
+  return axios.isAxiosError(error) && !error.response;
+}
+
+function createUploadFormData(file: File) {
   const formData = new FormData();
   formData.append("file", file);
+  return formData;
+}
+
+export async function omniUploadFile(file: File, providedToken?: string, onProgress?: (percent: number) => void) {
   const headers: Record<string, string> = {};
   const token = providedToken || getAuthToken();
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await apiClient.post("/api/omni/upload", formData, { headers });
-  return response.data;
+
+  const configuredCandidates = getOmniUploadApiBaseUrlCandidates();
+  const candidates = cachedOmniUploadBaseUrl !== null
+    ? [cachedOmniUploadBaseUrl, ...configuredCandidates.filter((baseUrl) => baseUrl !== cachedOmniUploadBaseUrl)]
+    : configuredCandidates;
+  let lastError: unknown;
+
+  for (const baseUrl of candidates) {
+    if (baseUrl && baseUrl !== cachedOmniUploadBaseUrl) {
+      const reachable = await canReachOmniUploadBaseUrl(baseUrl);
+      if (!reachable) continue;
+    }
+
+    try {
+      const response = await axios.post(buildApiUrl(baseUrl, "/api/omni/upload"), createUploadFormData(file), {
+        headers,
+        timeout: OMNI_UPLOAD_TIMEOUT_MS,
+        onUploadProgress: (event) => {
+          if (!onProgress || !event.total) return;
+          onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+        },
+      });
+      cachedOmniUploadBaseUrl = baseUrl;
+      onProgress?.(100);
+      return response.data;
+    } catch (error: unknown) {
+      lastError = error;
+      if (!baseUrl || !shouldFallbackUpload(error)) {
+        throw error;
+      }
+    }
+  }
+
+  throw lastError || new Error("上传失败");
 }
 
 export async function omniListFiles() {
@@ -244,6 +302,13 @@ export async function omniListGenerated() {
 
 export async function omniDownloadGeneratedFile(filename: string): Promise<Blob> {
   const response = await apiClient.get(`/api/omni/generated/${encodeURIComponent(filename)}`, {
+    responseType: "blob",
+  });
+  return response.data;
+}
+
+export async function omniDownloadUploadedFile(filename: string): Promise<Blob> {
+  const response = await apiClient.get(`/api/omni/download/${encodeURIComponent(filename)}`, {
     responseType: "blob",
   });
   return response.data;

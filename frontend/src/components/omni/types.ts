@@ -22,16 +22,24 @@ export interface TechDetails {
   stderr?: string;
 }
 
+export interface ChatImageRef {
+  src: string;
+  title: string;
+  filename?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   type: "text" | "image" | "error";
   content: string;
   imageData?: string;
+  chartImages?: ChatImageRef[];
   taskId?: string;
   status?: StageStatus;
   artifacts?: OmniArtifactRef[];
   techDetails?: TechDetails;
+  sessionId?: string | null;
 }
 
 export interface OmniFile {
@@ -41,13 +49,19 @@ export interface OmniFile {
 }
 
 export interface PreviewData {
+  kind?: "table" | "pdf" | "image" | "download";
   columns: string[];
   rows: Record<string, unknown>[];
-  shape?: number[];
+  shape?: number[] | null;
   dtypes?: Record<string, string>;
   message?: string;
   imageUrl?: string;
   downloadUrl?: string;
+  text?: string;
+  pageCount?: number;
+  pagesRead?: number;
+  metadata?: Record<string, unknown>;
+  truncated?: boolean;
 }
 
 export interface GenFile {

@@ -25,6 +25,18 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+function decodeJwtPayload(token: string): { exp?: number } | null {
+  const payload = token.split('.')[1];
+  if (!payload) return null;
+  try {
+    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+    return JSON.parse(atob(padded));
+  } catch {
+    return null;
+  }
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
@@ -41,21 +53,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    queueMicrotask(() => {
       const storedToken = localStorage.getItem('autobi_token');
       const storedUser = localStorage.getItem('autobi_user');
 
       // 检查 token 是否已过期（JWT 的 exp 字段是 Unix 秒时间戳）
       let expired = false;
       if (storedToken) {
-        try {
-          const payload = JSON.parse(atob(storedToken.split('.')[1]));
-          if (payload.exp && payload.exp * 1000 < Date.now()) {
-            expired = true;
-          }
-        } catch {
-          expired = true;
-        }
+        const payload = decodeJwtPayload(storedToken);
+        expired = !payload || Boolean(payload.exp && payload.exp * 1000 < Date.now());
       }
 
       if (!expired && storedToken && storedUser) {
@@ -66,15 +72,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           localStorage.removeItem('autobi_user');
         }
       } else if (expired) {
-        // token 已过期，清除本地存储
+        // token 已过期或格式异常，清除本地存储
         localStorage.removeItem('autobi_token');
         localStorage.removeItem('autobi_user');
       }
 
       setIsInitialized(true);
-    }, 0);
-
-    return () => window.clearTimeout(timer);
+    });
   }, []);
 
   const login = (newToken: string, userData: User) => {

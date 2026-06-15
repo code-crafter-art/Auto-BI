@@ -1,8 +1,9 @@
 "use client";
 
+import Image from "next/image";
 import React, { useState, useRef, useEffect, useMemo } from "react";
 import { Eye, Download, Table, FileText, FileImage, MoreVertical, Search, ArrowUpDown, Loader2, BarChart3 } from "lucide-react";
-import { omniDownloadGeneratedFile } from "@/lib/api/client";
+import { omniDownloadGeneratedFile, omniDownloadUploadedFile } from "@/lib/api/client";
 import type { GenFile, PreviewData } from "./types";
 
 interface InspectorPanelProps {
@@ -21,6 +22,7 @@ function isImageFile(filename: string): boolean {
 function getFileIcon(filename: string) {
   if (isImageFile(filename)) return <FileImage size={13} className="text-purple-400" />;
   if (/\.(csv|xlsx?|json)$/i.test(filename)) return <Table size={13} className="text-emerald-400" />;
+  if (/\.pdf$/i.test(filename)) return <FileText size={13} className="text-red-400" />;
   if (/\.md$/i.test(filename)) return <FileText size={13} className="text-blue-400" />;
   return <FileText size={13} className="text-[#919bac]" />;
 }
@@ -31,8 +33,7 @@ function formatSize(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(2)}MB`;
 }
 
-async function downloadGenerated(filename: string) {
-  const blob = await omniDownloadGeneratedFile(filename);
+async function downloadBlob(filename: string, blob: Blob) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -41,6 +42,14 @@ async function downloadGenerated(filename: string) {
   link.click();
   link.remove();
   URL.revokeObjectURL(url);
+}
+
+async function downloadGenerated(filename: string) {
+  await downloadBlob(filename, await omniDownloadGeneratedFile(filename));
+}
+
+async function downloadUploaded(filename: string) {
+  await downloadBlob(filename, await omniDownloadUploadedFile(filename));
 }
 
 function ImageMenu({ filename, onDownload }: { filename: string; onDownload: () => void }) {
@@ -91,6 +100,8 @@ export default function InspectorPanel({
   const [sortConfig, setSortConfig] = useState<{ column: string; direction: "asc" | "desc" } | null>(null);
   const [imageObjectUrl, setImageObjectUrl] = useState<string | null>(null);
   const [imageLoading, setImageLoading] = useState(false);
+  const [pdfObjectUrl, setPdfObjectUrl] = useState<string | null>(null);
+  const [pdfLoading, setPdfLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
@@ -122,10 +133,43 @@ export default function InspectorPanel({
     };
   }, [selectedFile?.filename, preview?.imageUrl]);
 
-  const handleDownload = async (filename: string) => {
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    if (!selectedFile?.filename || preview?.kind !== "pdf") return;
+
+    const resetTimer = window.setTimeout(() => {
+      setPdfObjectUrl(null);
+      setPdfLoading(true);
+    }, 0);
+    omniDownloadUploadedFile(selectedFile.filename)
+      .then((blob) => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(new Blob([blob], { type: "application/pdf" }));
+        setPdfObjectUrl(objectUrl);
+      })
+      .catch(() => {
+        if (active) setPdfObjectUrl(null);
+      })
+      .finally(() => {
+        if (active) setPdfLoading(false);
+      });
+
+    return () => {
+      active = false;
+      window.clearTimeout(resetTimer);
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [selectedFile?.filename, preview?.kind]);
+
+  const handleDownload = async (filename: string, source: "generated" | "uploaded" = "generated") => {
     setDownloading(true);
     try {
-      await downloadGenerated(filename);
+      if (source === "uploaded") {
+        await downloadUploaded(filename);
+      } else {
+        await downloadGenerated(filename);
+      }
     } catch (error) {
       console.error("Download failed:", error);
       alert("下载失败，请稍后重试");
@@ -192,12 +236,17 @@ export default function InspectorPanel({
             检查器
           </h3>
         </div>
-        <div className="flex-1 flex flex-col items-center justify-center text-[#919bac] p-4 text-center">
-          <Eye size={32} className="mb-2 text-slate-200" />
-          <p className="text-xs">点击左侧文件进行预览</p>
+        <div className="flex-1 flex flex-col items-center justify-center p-4 text-center">
+          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-white text-[#7c3aed] shadow-sm border border-[#e2e6ed]">
+            <Eye size={22} />
+          </div>
+          <p className="text-sm font-semibold text-[#1e2330]">预览数据结构</p>
+          <p className="mt-1 max-w-[220px] text-[11px] leading-relaxed text-[#5b6478]">
+            点击左侧数据文件，查看字段、样本行、缺失值和生成结果。
+          </p>
           {generatedFiles.length > 0 && (
-            <div className="mt-4 w-full max-w-xs rounded-2xl bg-white/70 border border-[#e2e6ed] p-2 text-left">
-              <p className="px-2 pb-1 text-[10px] font-semibold text-slate-500">最近生成结果</p>
+            <div className="mt-4 w-full max-w-xs rounded-2xl bg-white border border-[#e2e6ed] p-2 text-left shadow-sm">
+              <p className="px-2 pb-1 text-[10px] font-semibold text-[#1e2330]">最近生成结果</p>
               {generatedFiles.slice(0, 4).map((file) => (
                 <button
                   key={file.filename}
@@ -243,10 +292,14 @@ export default function InspectorPanel({
               </div>
             )}
             {imageObjectUrl && (
-              <img
+              <Image
                 src={imageObjectUrl}
                 alt={selectedFile.filename}
-                className="max-w-full rounded-lg border border-slate-200 shadow-sm"
+                width={960}
+                height={540}
+                unoptimized
+                className="h-auto max-w-full rounded-lg border border-slate-200 shadow-sm"
+                style={{ objectFit: "contain" }}
               />
             )}
             <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -255,8 +308,56 @@ export default function InspectorPanel({
           </div>
         )}
 
+        {/* PDF browser preview */}
+        {preview.kind === "pdf" && (
+          <div className="flex h-full flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-[#e2e6ed] bg-white px-3 py-2 text-[11px] text-[#5b6478] shadow-sm">
+              <span className="truncate">{preview.message || "PDF 预览"}</span>
+              <button
+                type="button"
+                onClick={() => handleDownload(selectedFile.filename, "uploaded")}
+                disabled={downloading}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#7c3aed] px-2 py-1 text-[10px] font-semibold text-white hover:bg-[#6d28d9] disabled:opacity-60 transition-colors"
+              >
+                {downloading ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                下载
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-hidden rounded-lg border border-[#e2e6ed] bg-white shadow-sm min-h-[360px]">
+              {pdfLoading && (
+                <div className="flex h-full items-center justify-center text-[#919bac]">
+                  <Loader2 size={18} className="animate-spin" />
+                </div>
+              )}
+              {!pdfLoading && pdfObjectUrl && (
+                <iframe
+                  src={pdfObjectUrl}
+                  title={selectedFile.filename}
+                  className="h-full min-h-[360px] w-full border-0"
+                />
+              )}
+              {!pdfLoading && !pdfObjectUrl && (
+                <div className="flex h-full flex-col items-center justify-center p-4 text-center text-[#919bac]">
+                  <FileText size={32} className="mb-2 text-slate-200" />
+                  <p className="text-xs">浏览器无法内嵌预览该 PDF</p>
+                  <button
+                    type="button"
+                    onClick={() => handleDownload(selectedFile.filename, "uploaded")}
+                    disabled={downloading}
+                    className="mt-3 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60 transition-colors"
+                  >
+                    {downloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                    下载 PDF
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Download-only files */}
-        {preview.downloadUrl && (
+        {preview.kind !== "pdf" && preview.downloadUrl && (
           <div className="flex flex-col items-center justify-center h-full text-[#919bac]">
             <FileText size={40} className="mb-3 text-slate-200" />
             <p className="text-xs mb-3">{preview.message || "无法预览此文件类型"}</p>
@@ -273,7 +374,7 @@ export default function InspectorPanel({
         )}
 
         {/* Data table with search and sorting */}
-        {!preview.imageUrl && !preview.downloadUrl && preview.columns.length > 0 && (
+        {preview.kind !== "pdf" && !preview.imageUrl && !preview.downloadUrl && preview.columns.length > 0 && (
           <div className="flex flex-col h-full">
             <div className="mb-2 grid grid-cols-3 gap-1.5 shrink-0">
               <div className="rounded-lg bg-white border border-[#e2e6ed] px-2 py-1.5">
@@ -401,7 +502,7 @@ export default function InspectorPanel({
         )}
 
         {/* Empty state */}
-        {!preview.imageUrl && !preview.downloadUrl && preview.columns.length === 0 && preview.message && (
+        {preview.kind !== "pdf" && !preview.imageUrl && !preview.downloadUrl && preview.columns.length === 0 && preview.message && (
           <div className="flex flex-col items-center justify-center h-full text-[#919bac] text-center p-4">
             <FileText size={32} className="mb-2 text-slate-200" />
             <p className="text-xs">{preview.message}</p>

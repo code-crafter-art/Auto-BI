@@ -22,6 +22,9 @@ CACHE_DIR = os.path.join(tempfile.gettempdir(), "auto-bi-omni-cache")
 EXECUTION_TIMEOUT = int(os.getenv("OMNI_EXECUTION_TIMEOUT", "75"))
 USER_TTL = int(os.getenv("OMNI_USER_TTL", "1800"))  # 30 minutes by default
 MAX_INPUT_ROWS = int(os.getenv("OMNI_MAX_INPUT_ROWS", "100000"))
+MAX_EXCEL_ROWS = int(os.getenv("OMNI_MAX_EXCEL_ROWS", "50000"))
+PDF_MAX_PAGES = min(30, int(os.getenv("OMNI_PDF_MAX_PAGES", "30")))
+PDF_MAX_CHARS = int(os.getenv("OMNI_PDF_MAX_CHARS", "20000"))
 MAX_STDOUT_CHARS = int(os.getenv("OMNI_MAX_STDOUT_CHARS", "20000"))
 MAX_STDERR_CHARS = int(os.getenv("OMNI_MAX_STDERR_CHARS", "12000"))
 MAX_PLOTS = int(os.getenv("OMNI_MAX_PLOTS", "3"))
@@ -32,28 +35,10 @@ SANDBOX_MEMORY_MB = int(os.getenv("OMNI_SANDBOX_MEMORY_MB", "1536"))
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 SAMPLE_EXTENSIONS = (".csv", ".xlsx", ".xls", ".sqlite", ".db", ".json")
-LEGACY_SAMPLE_FILENAMES = {
-    "olist_customers_dataset.csv",
-    "olist_geolocation_dataset.csv",
-    "olist_order_items_dataset.csv",
-    "olist_order_payments_dataset.csv",
-    "olist_order_reviews_dataset.csv",
-    "olist_orders_dataset.csv",
-    "olist_products_dataset.csv",
-    "olist_sellers_dataset.csv",
-    "product_category_name_translation.csv",
-}
-
-
 def _sync_bundled_samples(upload_dir: str):
-    """Keep the lightweight bundled demo sample available and remove old Olist sample files."""
+    """Keep the lightweight bundled demo sample available without touching user uploads."""
     try:
         import shutil
-        for legacy_name in LEGACY_SAMPLE_FILENAMES:
-            legacy_path = os.path.join(upload_dir, legacy_name)
-            if os.path.exists(legacy_path):
-                os.remove(legacy_path)
-
         data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data")
         if not os.path.exists(data_dir):
             return 0
@@ -203,11 +188,22 @@ import os, sys, json, base64, builtins
 GENERATED_DIR = {generated_dir!r}
 UPLOAD_DIR = {upload_dir!r}
 MAX_INPUT_ROWS = {MAX_INPUT_ROWS!r}
+MAX_EXCEL_ROWS = {MAX_EXCEL_ROWS!r}
+PDF_MAX_PAGES = {PDF_MAX_PAGES!r}
+PDF_MAX_CHARS = {PDF_MAX_CHARS!r}
 MAX_STDOUT_CHARS = {MAX_STDOUT_CHARS!r}
 MAX_PLOTS = {MAX_PLOTS!r}
 MAX_PLOT_BYTES = {MAX_PLOT_BYTES!r}
 MAX_GENERATED_FILE_BYTES = {MAX_GENERATED_FILE_BYTES!r}
 os.makedirs(GENERATED_DIR, exist_ok=True)
+_initial_generated_state = {{}}
+for _name in os.listdir(GENERATED_DIR):
+    _path = os.path.join(GENERATED_DIR, _name)
+    if os.path.isfile(_path):
+        try:
+            _initial_generated_state[_name] = (os.path.getmtime(_path), os.path.getsize(_path))
+        except OSError:
+            pass
 
 _printed_chars = 0
 _original_print = builtins.print
@@ -240,19 +236,156 @@ def _notice_truncated(filename, max_rows):
     if max_rows:
         _original_print(f"[OmniData] {{filename}} 为控制内存最多读取 {{max_rows}} 行；如需全量精确计算请缩小文件或分批聚合。")
 
+def _bounded_max_rows(value, ext):
+    try:
+        bounded = int(value or MAX_INPUT_ROWS)
+    except (TypeError, ValueError):
+        bounded = MAX_INPUT_ROWS
+    if bounded <= 0:
+        bounded = MAX_INPUT_ROWS
+    bounded = min(bounded, MAX_INPUT_ROWS)
+    if ext in (".xlsx", ".xls"):
+        bounded = min(bounded, MAX_EXCEL_ROWS)
+    return bounded
+
+def _clean_pdf_metadata(metadata):
+    result = {{}}
+    if not metadata:
+        return result
+    for key, value in dict(metadata).items():
+        if value is None:
+            continue
+        result[str(key).lstrip("/")] = str(value)
+    return result
+
+def _normalize_pdf_text(text):
+    import re
+    text = (text or "").replace("\\x00", "")
+    text = re.sub(r"[ \\t]+", " ", text)
+    text = re.sub(r"\\n{{3,}}", "\\n\\n", text)
+    return text.strip()
+
+def _extract_pdf_with_pymupdf(path, max_pages, max_chars):
+    import fitz
+    doc = fitz.open(path)
+    try:
+        if doc.needs_pass and not doc.authenticate(""):
+            raise ValueError("PDF 已加密，无法读取文本")
+        page_count = doc.page_count
+        pages_to_read = min(max_pages, page_count)
+        page_texts = []
+        pages_read = 0
+        total_chars = 0
+        truncated = page_count > max_pages
+        for page_index in range(pages_to_read):
+            pages_read += 1
+            page = doc.load_page(page_index)
+            page_text = _normalize_pdf_text(page.get_text("text", sort=True))
+            if not page_text:
+                continue
+            remaining = max_chars - total_chars
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(page_text) > remaining:
+                page_text = page_text[:remaining]
+                truncated = True
+            total_chars += len(page_text)
+            page_texts.append(page_text)
+        return {{
+            "text": "\\n\\n".join(page_texts),
+            "page_count": page_count,
+            "pages_read": pages_read,
+            "metadata": doc.metadata or {{}},
+            "truncated": truncated,
+        }}
+    finally:
+        doc.close()
+
+def _extract_pdf_with_pypdf(path, max_pages, max_chars):
+    from pypdf import PdfReader
+    reader = PdfReader(path, strict=False)
+    if reader.is_encrypted:
+        try:
+            reader.decrypt("")
+        except Exception as exc:
+            raise ValueError("PDF 已加密，无法读取文本") from exc
+        if reader.is_encrypted:
+            raise ValueError("PDF 已加密，无法读取文本")
+    page_count = len(reader.pages)
+    page_texts = []
+    pages_read = 0
+    total_chars = 0
+    truncated = page_count > max_pages
+    for page in reader.pages[:max_pages]:
+        pages_read += 1
+        try:
+            page_text = _normalize_pdf_text(page.extract_text() or "")
+        except Exception:
+            page_text = ""
+        if not page_text:
+            continue
+        remaining = max_chars - total_chars
+        if remaining <= 0:
+            truncated = True
+            break
+        if len(page_text) > remaining:
+            page_text = page_text[:remaining]
+            truncated = True
+        total_chars += len(page_text)
+        page_texts.append(page_text)
+    return {{
+        "text": "\\n\\n".join(page_texts),
+        "page_count": page_count,
+        "pages_read": pages_read,
+        "metadata": _clean_pdf_metadata(reader.metadata),
+        "truncated": truncated,
+    }}
+
+def load_pdf(filename, max_pages=PDF_MAX_PAGES, max_chars=PDF_MAX_CHARS):
+    path = _safe_upload_path(filename)
+    if os.path.splitext(filename)[1].lower() != ".pdf":
+        raise ValueError("load_pdf 只支持 .pdf 文件")
+    try:
+        max_pages = max(1, min(30, int(max_pages or PDF_MAX_PAGES), PDF_MAX_PAGES))
+    except (TypeError, ValueError):
+        max_pages = PDF_MAX_PAGES
+    try:
+        max_chars = max(1000, min(int(max_chars or PDF_MAX_CHARS), PDF_MAX_CHARS))
+    except (TypeError, ValueError):
+        max_chars = PDF_MAX_CHARS
+
+    try:
+        extracted = _extract_pdf_with_pymupdf(path, max_pages, max_chars)
+    except ImportError:
+        extracted = _extract_pdf_with_pypdf(path, max_pages, max_chars)
+
+    text = extracted.get("text") or ""
+    if not text.strip():
+        _original_print(f"[OmniData] {{filename}} 未提取到文本；可能是扫描件或图片型 PDF，首版暂不支持 OCR。")
+    elif extracted.get("truncated"):
+        _original_print(f"[OmniData] {{filename}} 为控制资源最多读取前 {{max_pages}} 页、{{len(text)}} 字符。")
+    return {{
+        "filename": filename,
+        "page_count": extracted.get("page_count", 0),
+        "pages_read": extracted.get("pages_read", 0),
+        "text": text,
+        "metadata": _clean_pdf_metadata(extracted.get("metadata")),
+        "truncated": bool(extracted.get("truncated")),
+    }}
+
 def load_data(filename, table=None, max_rows=MAX_INPUT_ROWS, **kwargs):
     import sqlite3, pandas as pd
     path = _safe_upload_path(filename)
     ext = os.path.splitext(filename)[1].lower()
-    if max_rows is None or max_rows <= 0:
-        max_rows = MAX_INPUT_ROWS
+    max_rows = _bounded_max_rows(max_rows, ext)
     if ext == ".csv":
-        kwargs.setdefault("nrows", max_rows)
+        kwargs["nrows"] = min(_bounded_max_rows(kwargs.get("nrows", max_rows), ext), max_rows)
         df = pd.read_csv(path, **kwargs)
         _notice_truncated(filename, kwargs.get("nrows"))
         return df
     if ext in (".xlsx", ".xls"):
-        kwargs.setdefault("nrows", max_rows)
+        kwargs["nrows"] = min(_bounded_max_rows(kwargs.get("nrows", max_rows), ext), max_rows)
         df = pd.read_excel(path, **kwargs)
         _notice_truncated(filename, kwargs.get("nrows"))
         return df
@@ -285,6 +418,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.font_manager as fm
+from matplotlib.figure import Figure as _MatplotlibFigure
 import os as _os
 _cjk_font_paths = [
     _os.path.join(matplotlib.get_data_path(), "fonts", "ttf", "NotoSansCJK-Regular.ttc"),
@@ -304,26 +438,40 @@ if _cjk_found:
             plt.rcParams["axes.unicode_minus"] = False
             break
 _generated_plots = []
-_original_savefig = plt.savefig
-def _bounded_figure():
-    fig = plt.gcf()
+_original_pyplot_savefig = plt.savefig
+_original_figure_savefig = _MatplotlibFigure.savefig
+def _bounded_figure(fig=None):
+    fig = fig or plt.gcf()
     w, h = fig.get_size_inches()
     if w > 12 or h > 8:
         fig.set_size_inches(min(w, 12), min(h, 8), forward=True)
-def _patched_savefig(fname, *args, **kwargs):
+def _remember_plot(fname):
+    fname_str = str(fname)
+    if not fname_str.endswith(".png"):
+        return
+    if not os.path.isabs(fname_str):
+        fname_str = os.path.abspath(fname_str)
+    if fname_str not in _generated_plots and len(_generated_plots) < MAX_PLOTS:
+        _generated_plots.append(fname_str)
+def _patched_pyplot_savefig(fname, *args, **kwargs):
     _bounded_figure()
     kwargs["dpi"] = min(int(kwargs.get("dpi", 120) or 120), 150)
     kwargs.setdefault("bbox_inches", "tight")
-    _original_savefig(fname, *args, **kwargs)
-    fname_str = str(fname)
-    if fname_str.endswith(".png") and fname_str not in _generated_plots and len(_generated_plots) < MAX_PLOTS:
-        _generated_plots.append(fname_str)
-plt.savefig = _patched_savefig
+    _original_pyplot_savefig(fname, *args, **kwargs)
+    _remember_plot(fname)
+def _patched_figure_savefig(self, fname, *args, **kwargs):
+    _bounded_figure(self)
+    kwargs["dpi"] = min(int(kwargs.get("dpi", 120) or 120), 150)
+    kwargs.setdefault("bbox_inches", "tight")
+    _original_figure_savefig(self, fname, *args, **kwargs)
+    _remember_plot(fname)
+plt.savefig = _patched_pyplot_savefig
+_MatplotlibFigure.savefig = _patched_figure_savefig
 def _patched_show():
     if len(_generated_plots) >= MAX_PLOTS:
         return
     fname = os.path.join(GENERATED_DIR, f"plot_{{len(_generated_plots)}}.png")
-    _patched_savefig(fname, dpi=120, bbox_inches="tight")
+    _patched_pyplot_savefig(fname, dpi=120, bbox_inches="tight")
 plt.show = _patched_show
 '''
 
@@ -338,7 +486,13 @@ for pf in _generated_plots[:MAX_PLOTS]:
 for f in sorted(os.listdir(GENERATED_DIR)):
     fpath = os.path.join(GENERATED_DIR, f)
     if os.path.isfile(fpath):
-        if os.path.getsize(fpath) > MAX_GENERATED_FILE_BYTES:
+        try:
+            current_state = (os.path.getmtime(fpath), os.path.getsize(fpath))
+        except OSError:
+            continue
+        if _initial_generated_state.get(f) == current_state:
+            continue
+        if current_state[1] > MAX_GENERATED_FILE_BYTES:
             _original_print(f"[OmniData] 生成文件 {f} 超过大小限制，保留文件但不建议直接下载。")
         result["generated_files"].append(f)
 _original_print("\\n__OMNI_RESULT__:" + json.dumps(result))
