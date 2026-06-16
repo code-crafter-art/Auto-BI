@@ -32,3 +32,17 @@ pyjwt
 bcrypt
 pypdf
 PyMuPDF
+altair
+networkx
+missingno
+wordcloud
+python-dateutil
+pytz
+jsonschema
+rapidfuzz
+pyjanitor
+jieba
+opencc-python-reimplemented
+requests>=2.31.0
+playwright>=1.40.0
+beautifulsoup4>=4.12.0

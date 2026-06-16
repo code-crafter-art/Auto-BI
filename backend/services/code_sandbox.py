@@ -23,8 +23,8 @@ EXECUTION_TIMEOUT = int(os.getenv("OMNI_EXECUTION_TIMEOUT", "75"))
 USER_TTL = int(os.getenv("OMNI_USER_TTL", "1800"))  # 30 minutes by default
 MAX_INPUT_ROWS = int(os.getenv("OMNI_MAX_INPUT_ROWS", "100000"))
 MAX_EXCEL_ROWS = int(os.getenv("OMNI_MAX_EXCEL_ROWS", "50000"))
-PDF_MAX_PAGES = min(30, int(os.getenv("OMNI_PDF_MAX_PAGES", "30")))
-PDF_MAX_CHARS = int(os.getenv("OMNI_PDF_MAX_CHARS", "20000"))
+PDF_MAX_PAGES = int(os.getenv("OMNI_PDF_MAX_PAGES", "30"))
+PDF_MAX_CHARS = None  # No character limit
 MAX_STDOUT_CHARS = int(os.getenv("OMNI_MAX_STDOUT_CHARS", "20000"))
 MAX_STDERR_CHARS = int(os.getenv("OMNI_MAX_STDERR_CHARS", "12000"))
 MAX_PLOTS = int(os.getenv("OMNI_MAX_PLOTS", "3"))
@@ -154,14 +154,17 @@ def _sandbox_preexec(timeout: int):
 
 
 def _safe_env() -> dict:
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    """Return a minimal child environment without deployment secrets."""
+    env = {
+        "PYTHONIOENCODING": "utf-8",
+        "MPLBACKEND": "Agg",
+    }
     # Scientific Python libraries can spawn many threads by default. On 4C/4G this hurts responsiveness.
     for key in [
         "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
         "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS",
     ]:
         env[key] = "1"
-    env.setdefault("MPLBACKEND", "Agg")
     return env
 
 
@@ -187,10 +190,14 @@ def execute_code(code: str, user_id: int, timeout: int = EXECUTION_TIMEOUT) -> d
 import os, sys, json, base64, builtins
 GENERATED_DIR = {generated_dir!r}
 UPLOAD_DIR = {upload_dir!r}
+os.environ["TMPDIR"] = GENERATED_DIR
+os.environ["TEMP"] = GENERATED_DIR
+os.environ["TMP"] = GENERATED_DIR
 MAX_INPUT_ROWS = {MAX_INPUT_ROWS!r}
 MAX_EXCEL_ROWS = {MAX_EXCEL_ROWS!r}
 PDF_MAX_PAGES = {PDF_MAX_PAGES!r}
 PDF_MAX_CHARS = {PDF_MAX_CHARS!r}
+PDF_MAX_CHARS = 10 * 1000 * 1000 if PDF_MAX_CHARS is None else PDF_MAX_CHARS
 MAX_STDOUT_CHARS = {MAX_STDOUT_CHARS!r}
 MAX_PLOTS = {MAX_PLOTS!r}
 MAX_PLOT_BYTES = {MAX_PLOT_BYTES!r}
@@ -261,6 +268,8 @@ def _clean_pdf_metadata(metadata):
 def _normalize_pdf_text(text):
     import re
     text = (text or "").replace("\\x00", "")
+    # Normalize encoding to handle special characters
+    text = text.encode("utf-8", errors="replace").decode("utf-8")
     text = re.sub(r"[ \\t]+", " ", text)
     text = re.sub(r"\\n{{3,}}", "\\n\\n", text)
     return text.strip()
@@ -342,18 +351,21 @@ def _extract_pdf_with_pypdf(path, max_pages, max_chars):
         "truncated": truncated,
     }}
 
-def load_pdf(filename, max_pages=PDF_MAX_PAGES, max_chars=PDF_MAX_CHARS):
+def load_pdf(filename, max_pages=PDF_MAX_PAGES, max_chars=PDF_MAX_CHARS, extract_tables=True):
     path = _safe_upload_path(filename)
     if os.path.splitext(filename)[1].lower() != ".pdf":
         raise ValueError("load_pdf 只支持 .pdf 文件")
     try:
-        max_pages = max(1, min(30, int(max_pages or PDF_MAX_PAGES), PDF_MAX_PAGES))
+        max_pages = max(1, int(max_pages or PDF_MAX_PAGES))
     except (TypeError, ValueError):
         max_pages = PDF_MAX_PAGES
     try:
-        max_chars = max(1000, min(int(max_chars or PDF_MAX_CHARS), PDF_MAX_CHARS))
+        if max_chars is None:
+            max_chars = 10 * 1000 * 1000  # 10 million chars (practical limit
+        else:
+            max_chars = max(1000, int(max_chars))
     except (TypeError, ValueError):
-        max_chars = PDF_MAX_CHARS
+        max_chars = 10 * 1000 * 1000
 
     try:
         extracted = _extract_pdf_with_pymupdf(path, max_pages, max_chars)
@@ -361,18 +373,99 @@ def load_pdf(filename, max_pages=PDF_MAX_PAGES, max_chars=PDF_MAX_CHARS):
         extracted = _extract_pdf_with_pypdf(path, max_pages, max_chars)
 
     text = extracted.get("text") or ""
+    tables = []
+
+    # 提取表格（文本型 PDF）
+    if extract_tables:
+        try:
+            import fitz
+            doc = fitz.open(path)
+            for page_index in range(min(max_pages, len(doc))):
+                page = doc.load_page(page_index)
+                try:
+                    page_tables = page.find_tables()
+                    if page_tables and page_tables.tables:
+                        for tbl_idx, tbl in enumerate(page_tables.tables):
+                            try:
+                                df = tbl.to_pandas()
+                                tables.append({{
+                                    "page": page_index + 1,
+                                    "table_index": tbl_idx,
+                                    "headers": df.columns.tolist(),
+                                    "data": df.values.tolist(),
+                                    "markdown": df.to_markdown(index=False),
+                                }})
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            doc.close()
+        except Exception:
+            pass
+
     if not text.strip():
-        _original_print(f"[OmniData] {{filename}} 未提取到文本；可能是扫描件或图片型 PDF，首版暂不支持 OCR。")
+        _original_print(f"[OmniData] {{filename}} 未提取到文本；可能是扫描件或图片型 PDF，如需 OCR 请使用 DeepSeek-OCR API。")
     elif extracted.get("truncated"):
         _original_print(f"[OmniData] {{filename}} 为控制资源最多读取前 {{max_pages}} 页、{{len(text)}} 字符。")
-    return {{
+
+    result = {{
         "filename": filename,
         "page_count": extracted.get("page_count", 0),
         "pages_read": extracted.get("pages_read", 0),
         "text": text,
         "metadata": _clean_pdf_metadata(extracted.get("metadata")),
         "truncated": bool(extracted.get("truncated")),
+        "tables": tables,
+        "table_count": len(tables),
     }}
+
+    if tables:
+        _original_print(f"[OmniData] {{filename}} 检测到 {{len(tables)}} 个表格。")
+
+    return result
+
+def extract_table_to_csv(filename, page_num=None, table_index=0, output_name=None):
+    import pandas as pd
+
+    doc = load_pdf(filename)
+    tables = doc.get('tables', [])
+
+    if not tables:
+        _original_print("[OmniData] 未检测到任何表格")
+        return None
+
+    # 筛选页码
+    if page_num is not None:
+        page_tables = [t for t in tables if t['page'] == page_num]
+        if not page_tables:
+            all_pages = sorted(set(t['page'] for t in tables))
+            page_info = ", ".join([str(p) for p in all_pages])
+            _original_print("[OmniData] 第 " + str(page_num) + " 页没有表格，有表格的页码: " + page_info)
+            return None
+        tables = page_tables
+
+    # 选择表格
+    if table_index >= len(tables):
+        _original_print("[OmniData] 表格索引超出范围，该页只有 " + str(len(tables)) + " 个表格")
+        return None
+
+    tbl = tables[table_index]
+    df = pd.DataFrame(tbl['data'], columns=tbl['headers'])
+
+    # 生成输出文件名
+    if output_name is None:
+        base_name = os.path.splitext(filename)[0]
+        page_suffix = "_page" + str(tbl['page']) if page_num else ""
+        idx_suffix = "_tbl" + str(table_index) if page_num else ""
+        output_name = base_name + page_suffix + idx_suffix + ".csv"
+
+    # 保存到生成目录
+    output_path = os.path.join(GENERATED_DIR, output_name)
+    df.to_csv(output_path, index=False, encoding='utf-8-sig')
+
+    _original_print("[OmniData] 已提取表格（第 " + str(tbl['page']) + " 页，形状 " + str(df.shape) + "）→ " + output_name)
+
+    return df
 
 def load_data(filename, table=None, max_rows=MAX_INPUT_ROWS, **kwargs):
     import sqlite3, pandas as pd
@@ -473,6 +566,205 @@ def _patched_show():
     fname = os.path.join(GENERATED_DIR, f"plot_{{len(_generated_plots)}}.png")
     _patched_pyplot_savefig(fname, dpi=120, bbox_inches="tight")
 plt.show = _patched_show
+
+# ---- Lightweight sandbox hardening for user code ----
+import importlib.abc as _importlib_abc
+import io as _io
+
+_ALLOWED_READ_ROOTS = [os.path.abspath(UPLOAD_DIR), os.path.abspath(GENERATED_DIR)]
+for _candidate in [sys.prefix, getattr(sys, "base_prefix", ""), getattr(sys, "exec_prefix", "")]:
+    if _candidate:
+        _candidate = os.path.abspath(_candidate)
+        if _candidate not in _ALLOWED_READ_ROOTS:
+            _ALLOWED_READ_ROOTS.append(_candidate)
+for _entry in list(sys.path):
+    if _entry and ("site-packages" in _entry or "dist-packages" in _entry):
+        _entry = os.path.abspath(_entry)
+        if _entry not in _ALLOWED_READ_ROOTS:
+            _ALLOWED_READ_ROOTS.append(_entry)
+
+for _font_root in ["/usr/share/fonts", "/usr/local/share/fonts"]:
+    if os.path.isdir(_font_root):
+        _font_root = os.path.abspath(_font_root)
+        if _font_root not in _ALLOWED_READ_ROOTS:
+            _ALLOWED_READ_ROOTS.append(_font_root)
+
+_ALLOWED_WRITE_ROOTS = [os.path.abspath(GENERATED_DIR)]
+_DENIED_IMPORT_ROOTS = {{
+    "aiohttp", "dill", "fcntl", "ftplib", "httpx",
+    "pty", "requests", "resource", "smtplib",
+    "telnetlib", "websocket", "websockets",
+}}
+_DENIED_IMPORT_EXACT = {{"http.server", "urllib3"}}
+
+_original_import = builtins.__import__
+_original_open = builtins.open
+_original_io_open = _io.open
+_original_os_open = os.open
+
+
+def _sandbox_abspath(path):
+    if isinstance(path, int):
+        return path
+    return os.path.abspath(os.path.normpath(os.fspath(path)))
+
+
+def _is_under(path, roots):
+    if isinstance(path, int):
+        return True
+    path = _sandbox_abspath(path)
+    for root in roots:
+        try:
+            if os.path.commonpath([root, path]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_write_mode(mode):
+    return any(flag in str(mode) for flag in ("w", "a", "x", "+"))
+
+
+def _validate_file_access(path, mode="r"):
+    if isinstance(path, int):
+        return path
+    if _is_write_mode(mode):
+        if not _is_under(path, _ALLOWED_WRITE_ROOTS):
+            raise PermissionError("沙箱禁止写入工作区外文件")
+    elif not _is_under(path, _ALLOWED_READ_ROOTS):
+        raise PermissionError("沙箱禁止读取工作区外文件")
+    return path
+
+
+def _sandbox_open(file, mode="r", *args, **kwargs):
+    _validate_file_access(file, mode)
+    return _original_open(file, mode, *args, **kwargs)
+
+
+def _sandbox_io_open(file, mode="r", *args, **kwargs):
+    _validate_file_access(file, mode)
+    return _original_io_open(file, mode, *args, **kwargs)
+
+
+def _blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
+    root = (name or "").split(".")[0]
+    if root in _DENIED_IMPORT_ROOTS or name in _DENIED_IMPORT_EXACT:
+        raise PermissionError("沙箱禁止导入模块: " + str(name))
+    return _original_import(name, globals, locals, fromlist, level)
+
+
+def _deny_os_call(*args, **kwargs):
+    raise PermissionError("沙箱禁止执行系统/进程操作")
+
+
+def _wrap_path_delete(fn):
+    def _wrapped(path, *args, **kwargs):
+        if not _is_under(path, _ALLOWED_WRITE_ROOTS):
+            raise PermissionError("沙箱禁止修改工作区外文件")
+        return fn(path, *args, **kwargs)
+    return _wrapped
+
+
+def _wrap_path_create(fn):
+    def _wrapped(path, *args, **kwargs):
+        if not _is_under(path, _ALLOWED_WRITE_ROOTS):
+            raise PermissionError("沙箱禁止创建工作区外目录")
+        return fn(path, *args, **kwargs)
+    return _wrapped
+
+
+def _wrap_two_path_mutation(fn):
+    def _wrapped(src, dst, *args, **kwargs):
+        if not (_is_under(src, _ALLOWED_WRITE_ROOTS) and _is_under(dst, _ALLOWED_WRITE_ROOTS)):
+            raise PermissionError("沙箱禁止移动/替换工作区外文件")
+        return fn(src, dst, *args, **kwargs)
+    return _wrapped
+
+
+builtins.open = _sandbox_open
+_io.open = _sandbox_io_open
+builtins.__import__ = _blocked_import
+
+for _mod_name in list(_DENIED_IMPORT_ROOTS | {{name.split(".")[0] for name in _DENIED_IMPORT_EXACT}}):
+    sys.modules.pop(_mod_name, None)
+
+def _deny_network(*args, **kwargs):
+    raise PermissionError("沙箱禁止网络访问")
+
+try:
+    import socket as _socket
+    _socket.socket.connect = _deny_network
+    _socket.socket.connect_ex = _deny_network
+    _socket.socket.bind = _deny_network
+    _socket.socket.listen = _deny_network
+    _socket.socket.accept = _deny_network
+    _socket.create_connection = _deny_network
+    _socket.create_server = _deny_network
+except Exception:
+    pass
+try:
+    import urllib.request as _urllib_request
+    _urllib_request.urlopen = _deny_network
+    _urllib_request.URLopener.open = _deny_network
+    _urllib_request.FancyURLopener.open = _deny_network
+except Exception:
+    pass
+try:
+    import http.client as _http_client
+    _http_client.HTTPConnection.connect = _deny_network
+    _http_client.HTTPSConnection.connect = _deny_network
+except Exception:
+    pass
+try:
+    import ctypes as _ctypes
+    _ctypes.CDLL = _deny_os_call
+    _ctypes.PyDLL = _deny_os_call
+    _ctypes.WinDLL = _deny_os_call
+    _ctypes.OleDLL = _deny_os_call
+    _ctypes.cdll.LoadLibrary = _deny_os_call
+    _ctypes.pydll.LoadLibrary = _deny_os_call
+except Exception:
+    pass
+try:
+    import subprocess as _subprocess
+    _subprocess.Popen = _deny_os_call
+    _subprocess.run = _deny_os_call
+    _subprocess.call = _deny_os_call
+    _subprocess.check_call = _deny_os_call
+    _subprocess.check_output = _deny_os_call
+except Exception:
+    pass
+try:
+    import multiprocessing as _multiprocessing
+    _multiprocessing.Process = _deny_os_call
+    _multiprocessing.Pool = _deny_os_call
+except Exception:
+    pass
+
+for _name in ["system", "popen", "fork", "forkpty", "kill", "killpg", "chmod", "chown", "lchmod", "lchown", "link", "symlink"]:
+    if hasattr(os, _name):
+        setattr(os, _name, _deny_os_call)
+for _name in ["spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe", "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe"]:
+    if hasattr(os, _name):
+        setattr(os, _name, _deny_os_call)
+for _name in ["remove", "unlink", "rmdir"]:
+    if hasattr(os, _name):
+        setattr(os, _name, _wrap_path_delete(getattr(os, _name)))
+for _name in ["makedirs", "mkdir"]:
+    if hasattr(os, _name):
+        setattr(os, _name, _wrap_path_create(getattr(os, _name)))
+for _name in ["rename", "replace"]:
+    if hasattr(os, _name):
+        setattr(os, _name, _wrap_two_path_mutation(getattr(os, _name)))
+if hasattr(os, "open"):
+    def _sandbox_os_open(path, flags, mode=0o777, *args, **kwargs):
+        write_flags = 0
+        for _flag_name in ["O_WRONLY", "O_RDWR", "O_CREAT", "O_APPEND", "O_TRUNC"]:
+            write_flags |= getattr(os, _flag_name, 0)
+        _validate_file_access(path, "w" if flags & write_flags else "r")
+        return _original_os_open(path, flags, mode, *args, **kwargs)
+    os.open = _sandbox_os_open
 '''
 
     epilogue = '''
@@ -511,15 +803,19 @@ _original_print("\\n__OMNI_RESULT__:" + json.dumps(result))
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=CACHE_DIR,
-            text=True,
             env=_safe_env(),
             preexec_fn=_sandbox_preexec(timeout),
         )
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout)
+        # Force UTF-8 decoding to handle emojis and special characters on Windows
+        stdout = stdout_bytes.decode("utf-8", errors="replace")
+        stderr = stderr_bytes.decode("utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         if proc:
             proc.kill()
-            stdout, stderr = proc.communicate()
+            stdout_bytes, stderr_bytes = proc.communicate()
+            stdout = stdout_bytes.decode("utf-8", errors="replace")
+            stderr = stderr_bytes.decode("utf-8", errors="replace")
         else:
             stdout, stderr = "", ""
         return {

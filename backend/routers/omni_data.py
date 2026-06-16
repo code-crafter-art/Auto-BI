@@ -13,6 +13,7 @@ Endpoints:
   POST   /api/omni/cleanup           — 主动清理当前用户数据
 """
 import os
+import ast
 import json
 import math
 import uuid
@@ -43,8 +44,12 @@ from services.code_sandbox import (
     get_user_generated_dir,
     clean_user_data,
 )
+from services.package_installer import detect_missing_module, install_missing_module, requirement_for_module
+from services.ocr_service import ocr_service
+from services.web_file_searcher import get_web_file_searcher
 from agents.llm_setup import get_llm
 from services.rag_service import rag_service
+from agents.multi_agent import MultiAgentWorkflow, MultiAgentWorkflowLite
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/omni", tags=["OmniData"])
@@ -75,6 +80,7 @@ FILE_BLOCK_CHAR_LIMIT = int(os.getenv("OMNI_FILE_BLOCK_CHARS", "18000"))
 PDF_MAX_PAGES = min(30, int(os.getenv("OMNI_PDF_MAX_PAGES", "30")))
 PDF_MAX_CHARS = int(os.getenv("OMNI_PDF_MAX_CHARS", "20000"))
 PDF_PREVIEW_CHARS = int(os.getenv("OMNI_PDF_PREVIEW_CHARS", "8000"))
+MAX_CODE_REPAIR_ATTEMPTS = max(1, min(4, int(os.getenv("OMNI_MAX_CODE_REPAIRS", "3"))))
 
 
 def _resolve_under(base_dir: str, filename: str) -> str:
@@ -375,6 +381,9 @@ def _extract_pdf_with_pypdf(path: str, max_pages: int, max_chars: int) -> dict:
 def _extract_pdf_preview(path: str, filename: str) -> dict:
     max_pages = max(1, min(30, PDF_MAX_PAGES))
     max_chars = max(1000, PDF_MAX_CHARS)
+    tables = []
+    used_ocr = False
+
     try:
         extracted = _extract_pdf_with_pymupdf(path, max_pages, max_chars)
     except ImportError:
@@ -384,14 +393,76 @@ def _extract_pdf_preview(path: str, filename: str) -> dict:
     page_count = int(extracted.get("page_count") or 0)
     pages_read = int(extracted.get("pages_read") or 0)
     truncated = bool(extracted.get("truncated"))
+
+    # 如果文本提取为空，尝试使用 OCR
+    if not text.strip() and ocr_service.available:
+        logger.info(f"  [OCR] {filename} 文本提取为空，尝试使用 DeepSeek-OCR...")
+        try:
+            ocr_result = ocr_service.extract_pdf_with_ocr(path, max_pages)
+            text = ocr_result.get("text") or ""
+            page_count = ocr_result.get("page_count", page_count)
+            pages_read = ocr_result.get("pages_read", pages_read)
+            truncated = ocr_result.get("truncated", truncated)
+            used_ocr = True
+
+            # 从 OCR 结果中提取表格
+            for page in ocr_result.get("pages", []):
+                page_tables = page.get("tables", [])
+                for idx, table in enumerate(page_tables):
+                    if table:
+                        tables.append({
+                            "page": page["page_num"],
+                            "table_index": idx,
+                            "headers": table[0] if table else [],
+                            "data": table[1:] if len(table) > 1 else [],
+                        })
+        except Exception as e:
+            logger.warning(f"  [OCR] {filename} OCR 处理失败: {e}")
+
+    # 如果有文本但没有表格，尝试提取表格（文本型 PDF）
+    if text.strip() and not tables:
+        try:
+            import fitz
+            doc = fitz.open(path)
+            for page_index in range(min(max_pages, len(doc))):
+                page = doc.load_page(page_index)
+                try:
+                    page_tables = page.find_tables()
+                    if page_tables and page_tables.tables:
+                        for tbl_idx, tbl in enumerate(page_tables.tables):
+                            try:
+                                df = tbl.to_pandas()
+                                tables.append({
+                                    "page": page_index + 1,
+                                    "table_index": tbl_idx,
+                                    "headers": df.columns.tolist(),
+                                    "data": df.values.tolist(),
+                                })
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            doc.close()
+        except Exception:
+            pass
+
+    # 生成消息
     if not text.strip():
-        message = "未提取到文本；该 PDF 可能是扫描件或图片型文档，首版暂不支持 OCR。"
+        if used_ocr:
+            message = "OCR 处理后仍未提取到有效文本，请检查 PDF 质量。"
+        else:
+            message = "未提取到文本；该 PDF 可能是扫描件或图片型文档。如需 OCR 支持，请配置 LLM_API_KEY。"
     else:
-        message = f"PDF 共 {page_count} 页，预览仅读取前 {pages_read} 页、提取 {len(text)} 字符"
+        message_parts = [f"PDF 共 {page_count} 页，预览仅读取前 {pages_read} 页、提取 {len(text)} 字符"]
+        if used_ocr:
+            message_parts.append("（已使用 OCR）")
+        if tables:
+            message_parts.append(f"，检测到 {len(tables)} 个表格")
         if page_count > max_pages:
-            message += "（PDF 预览最多读取前 30 页）"
+            message_parts.append("（PDF 预览最多读取前 30 页）")
         elif truncated:
-            message += "（已截断）"
+            message_parts.append("（已截断）")
+        message = "".join(message_parts)
 
     return {
         "kind": "pdf",
@@ -405,11 +476,14 @@ def _extract_pdf_preview(path: str, filename: str) -> dict:
         "metadata": _clean_pdf_metadata(extracted.get("metadata")),
         "truncated": truncated or len(text) > PDF_PREVIEW_CHARS,
         "message": message,
+        "tables": tables,
+        "usedOcr": used_ocr,
     }
 
 
 def _context_from_pdf_preview(filename: str, preview: dict) -> str:
     metadata = preview.get("metadata") or {}
+    tables = preview.get("tables") or []
     parts = [
         f"文件: {filename}",
         "类型: PDF 文档",
@@ -419,8 +493,31 @@ def _context_from_pdf_preview(filename: str, preview: dict) -> str:
         parts.append(f"元数据: {json.dumps(metadata, ensure_ascii=False, default=str)[:800]}")
     if preview.get("message"):
         parts.append(f"说明: {preview['message']}")
+    if preview.get("usedOcr"):
+        parts.append("处理方式: 使用 DeepSeek-OCR 进行光学字符识别")
+
+    # 添加表格信息
+    if tables:
+        parts.append(f"\n检测到 {len(tables)} 个表格:")
+        for idx, tbl in enumerate(tables[:5]):  # 最多显示前 5 个表格的摘要
+            headers = tbl.get("headers", [])
+            data = tbl.get("data", [])
+            parts.append(f"\n表格 {idx + 1} (第 {tbl.get('page', '?')} 页):")
+            parts.append(f"  列名: {headers}")
+            parts.append(f"  行数: {len(data)}")
+            if data:
+                parts.append(f"  前 2 行数据示例:")
+                for row in data[:2]:
+                    parts.append(f"    {row}")
+        if len(tables) > 5:
+            parts.append(f"\n（还有 {len(tables) - 5} 个表格未显示...）")
+
     text = preview.get("text") or ""
-    parts.append("文本片段:\n" + (text if text.strip() else "（未提取到可用文本）"))
+    if text.strip():
+        parts.append("\n文本片段:\n" + text)
+    else:
+        parts.append("\n（未提取到可用文本）")
+
     return _truncate_text("\n".join(parts), FILE_CONTEXT_CHAR_LIMIT)
 
 
@@ -702,7 +799,7 @@ async def execute_code_endpoint(
     current_user: User = Depends(get_user_from_token),
 ):
     """在当前用户环境中执行 Python 代码"""
-    result = execute_code(req.code, user_id=current_user.id, timeout=req.timeout or 60)
+    result = _execute_with_dependency_repair(req.code, user_id=current_user.id, timeout=req.timeout or 60)
     return result
 
 
@@ -710,6 +807,85 @@ async def execute_code_endpoint(
 
 def _sse_message(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _summarize_execution_error(exec_result: dict, stdout_limit: int = 2000, stderr_limit: int = 3000) -> dict:
+    stdout = exec_result.get("stdout", "") or ""
+    stderr = exec_result.get("stderr", "") or ""
+    combined = "\n".join(filter(None, [stderr, stdout]))
+    missing_module = detect_missing_module(combined)
+    return {
+        "stdout": stdout[:stdout_limit],
+        "stderr": stderr[:stderr_limit],
+        "combined": combined[: stdout_limit + stderr_limit],
+        "missing_module": missing_module,
+        "requirement": requirement_for_module(missing_module),
+    }
+
+
+def _build_dependency_avoidance_note(missing_module: str | None) -> str:
+    if not missing_module or requirement_for_module(missing_module):
+        return ""
+    return f"""
+
+特别注意：当前错误显示缺失模块 `{missing_module}`，且它不在自动安装白名单中。
+- 不要再 import 或使用 `{missing_module}`。
+- 不要建议 pip install，也不要换另一个同类冷门包。
+- 请用已可用库或标准库重写，优先使用 pandas、numpy、scipy、sklearn、statsmodels、matplotlib、seaborn、plotly、duckdb、polars、openpyxl、pyarrow、PyMuPDF、pypdf、altair、networkx、missingno、wordcloud、rapidfuzz、pyjanitor、jieba、opencc。
+- 如果无法完全复现原方案，请给出更简单但有用的近似分析，不要因为缺少该包而失败。"""
+
+
+def _code_imports_forbidden_module(code: str, module: str | None) -> bool:
+    if not code or not module:
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] == module:
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] == module:
+                return True
+    return False
+
+
+def _execute_with_dependency_repair(code: str, user_id: int, timeout: int | None = None) -> dict:
+    """Execute code once, auto-install one whitelisted missing dependency, then retry once."""
+    result = execute_code(code, user_id=user_id, timeout=timeout or 60)
+    if result.get("success"):
+        return result
+
+    combined_output = "\n".join(filter(None, [result.get("stderr", ""), result.get("stdout", "")]))
+    missing_module = detect_missing_module(combined_output)
+    if not missing_module:
+        return result
+
+    requirement = requirement_for_module(missing_module)
+    if not requirement:
+        result["dependency_repair"] = {
+            "attempted": False,
+            "installed": False,
+            "retried": False,
+            "module": missing_module,
+            "requirement": None,
+            "message": f"缺失模块 {missing_module} 不在自动安装白名单中",
+        }
+        return result
+
+    repair = install_missing_module(missing_module)
+    repair_data = repair.to_dict()
+    if repair.installed:
+        retry_result = execute_code(code, user_id=user_id, timeout=timeout or 60)
+        repair_data["retried"] = True
+        retry_result["dependency_repair"] = repair_data
+        return retry_result
+
+    result["dependency_repair"] = repair_data
+    return result
 
 
 def _format_omni_history(history: list[dict]) -> str:
@@ -880,6 +1056,182 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id
         if output_type not in {"auto", "report", "chart", "table", "file"}:
             output_type = "auto"
 
+        # ==================== 线上文件搜索逻辑 ====================
+        ONLINE_SEARCH_KEYWORDS = {
+            "搜索", "网上", "线上", "下载", "最新", "最近",
+            "财报", "年报", "数据", "报告", "报表", "统计",
+            "2024", "2025", "2026", "2023",
+            "pdf", "PDF", "csv", "CSV", "excel", "Excel"
+        }
+
+        # 判断是否需要线上搜索
+        query_lower = req.query.lower()
+        need_online_search = (
+            not selected_files  # 用户没传文件时优先考虑线上搜索
+            or any(keyword in req.query for keyword in ONLINE_SEARCH_KEYWORDS)
+            or any(keyword in query_lower for keyword in {"pdf", "csv", "excel"})
+        )
+
+        if need_online_search:
+            yield _sse_message({"type": "status", "stage": "understand", "message": "🔍 正在全网搜索相关数据文件..."})
+
+            try:
+                searcher = get_web_file_searcher()
+
+                # 智能判断文件类型
+                target_type = None
+                if "pdf" in query_lower:
+                    target_type = "pdf"
+                elif "csv" in query_lower:
+                    target_type = "csv"
+                elif "excel" in query_lower or "表格" in req.query:
+                    target_type = "excel"
+
+                # 搜索文件
+                search_files = searcher.search_files(req.query, file_type=target_type, max_results=5)
+
+                if search_files:
+                    yield _sse_message({
+                        "type": "status",
+                        "stage": "understand",
+                        "message": f"✅ 找到 {len(search_files)} 个相关文件，正在下载最相关的..."
+                    })
+
+                    # 下载第一个文件
+                    first_file = search_files[0]
+                    downloaded_name = searcher.download_file(first_file['url'], upload_dir)
+
+                    if downloaded_name:
+                        selected_files.append(downloaded_name)
+                        yield _sse_message({
+                            "type": "status",
+                            "stage": "understand",
+                            "message": f"📥 已下载: {first_file['title']}"
+                        })
+                        logger.info(f"  [Omni] 线上文件下载成功: {downloaded_name}")
+                    else:
+                        yield _sse_message({
+                            "type": "status",
+                            "stage": "understand",
+                            "message": "⚠️ 文件下载失败，将尝试其他方式..."
+                        })
+                else:
+                    yield _sse_message({
+                        "type": "status",
+                        "stage": "understand",
+                        "message": "未找到可直接下载的文件，将基于搜索结果进行分析..."
+                    })
+            except Exception as e:
+                logger.warning(f"  [Omni] 线上搜索失败: {e}")
+                yield _sse_message({
+                    "type": "status",
+                    "stage": "understand",
+                    "message": "线上搜索暂时不可用，将继续现有任务..."
+                })
+        # ============================================================
+
+        # ====================================================================
+        # 🧠 多智能体模式 - 7个专业智能体协作完成分析
+        # ====================================================================
+        MULTI_AGENT_KEYWORDS = {"多智能体", "多代理", "多agent", "深度分析", "专业分析", "详细分析"}
+        use_multi_agent = (
+            any(keyword in req.query for keyword in MULTI_AGENT_KEYWORDS)
+            or len(selected_files) > 1  # 多文件自动启用多智能体
+            or mode == "transform"  # 数据清洗模式需要更严谨的处理
+        )
+
+        if use_multi_agent:
+            yield _sse_message({
+                "type": "status",
+                "stage": "multi_agent",
+                "message": "🧠 已启用多智能体协作模式（7位专家为您服务）..."
+            })
+
+            # 构建文件上下文
+            file_contexts = []
+            for fn in selected_files:
+                context = _describe_file_context(upload_dir, fn)
+                file_contexts.append(_truncate_text(context, FILE_CONTEXT_CHAR_LIMIT))
+            file_block = "\n\n---\n\n".join(file_contexts) if file_contexts else "本次任务未选择文件。"
+
+            # 状态消息队列
+            status_queue = []
+
+            def status_callback(status):
+                msg = _sse_message({
+                    "type": "status",
+                    "stage": status.get("stage", ""),
+                    "message": status.get("message", "")
+                })
+                status_queue.append(msg)
+
+            # 执行多智能体工作流
+            workflow = MultiAgentWorkflow(
+                user_id=user_id,
+                upload_dir=upload_dir,
+                generated_dir=GENERATED_DIR,
+                status_callback=status_callback
+            )
+
+            # 启动工作流（使用 asyncio.create_task 让它在后台运行）
+            workflow_task = asyncio.create_task(workflow.run(
+                query=req.query,
+                selected_files=selected_files,
+                file_block=file_block,
+                mode=mode,
+                output_type=output_type
+            ))
+
+            # 定期检查状态队列并输出
+            while not workflow_task.done():
+                # 输出所有积累的状态消息
+                while status_queue:
+                    yield status_queue.pop(0)
+                await asyncio.sleep(0.1)
+
+            # 输出剩余的状态消息
+            while status_queue:
+                yield status_queue.pop(0)
+
+            # 获取最终结果
+            result = workflow_task.result()
+
+            # 返回最终报告
+            yield _sse_message({
+                "type": "token",
+                "text": result.get("final_report", ""),
+                "session_id": session_id
+            })
+
+            if session_id:
+                try:
+                    history_result = _build_omni_history_result(
+                        mode,
+                        output_type,
+                        result.get("success", False),
+                        result.get("final_report", ""),
+                        {"generated_files": result.get("generated_files", [])}
+                    )
+                    append_assistant_message_by_session_id(
+                        user_id, session_id, history_result,
+                        is_error=not result.get("success", False)
+                    )
+                except Exception as e:
+                    logger.warning(f"多智能体历史保存失败: {e}")
+
+            yield _sse_message({
+                "type": "stage",
+                "stage": "complete",
+                "generated_files": result.get("generated_files", []),
+                "downloaded_files": result.get("downloaded_files", []),
+                "execution_time": result.get("execution_time", 0),
+                "used_multi_agent": True,
+                "session_id": session_id
+            })
+            yield _sse_message({"type": "done", "session_id": session_id})
+            return
+
+        # ============================================================
         # Stage 0: File context
         yield _sse_message({"type": "status", "stage": "understand", "message": "📥 已接收任务，正在读取文件结构..."})
         file_contexts = []
@@ -977,6 +1329,48 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id
 - 输出目标：{output_type} — {output_instruction}
 - 自动可视化策略：当输出目标为 auto 且任务包含趋势、对比、分布、构成、排名、异常、相关性、业务表现等分析时，你需要自行判断是否生成图表；只要图表能让结论更清楚，就应生成 1-3 张最合适的 PNG 图表，不需要用户明确要求“生成图表”。
 {auto_chart_instruction}
+
+## 线上文件搜索能力
+系统已集成全网文件搜索与自动下载功能：
+1. **自动搜索触发**：当用户提到"搜索"、"网上"、"下载"、"最新"、"财报"、"年报"、"2024"等关键词，或未上传文件时，系统已自动完成全网搜索并下载最相关的文件
+2. **支持文件类型**：PDF、CSV、Excel、JSON 等可分析数据文件
+3. **透明使用**：搜索到的文件自动加入工作区，与用户本地上传文件使用方式完全一致
+4. **来源说明**：通过百度搜索引擎检索权威网站公开数据
+
+## PDF 表格提取功能说明
+系统已集成 DeepSeek-OCR 支持，可处理以下类型的 PDF：
+1. **文本型 PDF**：使用 PyMuPDF 直接提取文本和表格
+2. **扫描件/图片型 PDF**：使用 DeepSeek-OCR API 进行光学字符识别并提取表格
+3. **表格访问方式**：
+   - `doc = load_pdf("filename.pdf")` 返回的字典中包含 `tables` 字段
+   - 每个表格包含：`page`（页码）、`table_index`（表格索引）、`headers`（列名列表）、`data`（数据行列表）
+   - 可直接将表格数据转换为 DataFrame：`df = pd.DataFrame(tbl["data"], columns=tbl["headers"])`
+
+**代码示例 - 提取表格并保存为 CSV（推荐使用便捷函数）：**
+
+最简单的方式（一行代码搞定）：
+```python
+import pandas as pd
+import os
+
+# 提取第 6 页的第 1 个表格（table_index=0），自动保存为 CSV
+df = extract_table_to_csv("filename.pdf", page_num=6, table_index=0)
+
+# 如需自定义输出文件名
+df = extract_table_to_csv("filename.pdf", page_num=6, output_name="实验结果.csv")
+
+# 提取所有表格到不同的 CSV 文件
+doc = load_pdf("filename.pdf")
+for i, tbl in enumerate(doc['tables']):
+    df = pd.DataFrame(tbl['data'], columns=tbl['headers'])
+    filename = "table_page" + str(tbl['page']) + "_" + str(i) + ".csv"
+    df.to_csv(os.path.join(GENERATED_DIR, filename), index=False)
+```
+
+**重要提示：**
+- 用户请求中的"第6页"等页码信息应直接填入 `page_num=` 参数
+- 总是先检查 PDF 中有哪些页有表格：`print([t['page'] for t in doc['tables']])`
+- 代码必须放在 `<python_code_block>` 标签内，确保语法正确
 
 ## 数据文件上下文
 {file_block}
@@ -1125,11 +1519,95 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id
                 exec_result["generated_files"] = (exec_result.get("generated_files") or []) + fallback_result.get("generated_files", [])
                 exec_result["stdout"] = "\n".join(filter(None, [exec_result.get("stdout", ""), fallback_result.get("stdout", "")]))
 
-        # One-shot self-healing: if generated code fails, ask the LLM to repair and retry once.
-        repaired = False
+        dependency_repaired = False
         if not exec_result.get("success") and code_to_execute:
-            yield _sse_message({"type": "status", "stage": "execute", "message": "🛠️ 执行失败，正在尝试自动修复代码..."})
-            repair_prompt = f"""下面的 Python 数据分析代码执行失败。请根据错误修复它，并只在 `<python_code_block>` 标签中返回完整可执行代码。
+            combined_output = "\n".join(filter(None, [exec_result.get("stderr", ""), exec_result.get("stdout", "")]))
+            missing_module = detect_missing_module(combined_output)
+            requirement = requirement_for_module(missing_module)
+            if missing_module and requirement:
+                yield _sse_message({
+                    "type": "status",
+                    "stage": "execute",
+                    "message": f"📦 检测到缺失依赖 {missing_module}，正在安装白名单包 {requirement}...",
+                })
+                install_result = install_missing_module(missing_module)
+                install_data = install_result.to_dict()
+                if install_result.installed:
+                    yield _sse_message({
+                        "type": "status",
+                        "stage": "execute",
+                        "message": f"✅ 依赖 {requirement} 已就绪，正在重新执行分析代码...",
+                    })
+                    exec_result = execute_code(code_to_execute, user_id=user_id)
+                    install_data["retried"] = True
+                    exec_result["dependency_repair"] = install_data
+                    dependency_repaired = True
+                else:
+                    exec_result["dependency_repair"] = install_data
+                    yield _sse_message({
+                        "type": "status",
+                        "stage": "execute",
+                        "message": f"⚠️ 依赖 {requirement} 自动安装失败，将尝试修复代码。",
+                    })
+            elif missing_module:
+                exec_result["dependency_repair"] = {
+                    "attempted": False,
+                    "installed": False,
+                    "retried": False,
+                    "module": missing_module,
+                    "requirement": None,
+                    "message": f"缺失模块 {missing_module} 不在自动安装白名单中",
+                }
+
+        # Multi-attempt self-healing: if generated code still fails, ask the LLM to repair with error history.
+        repaired = False
+        repair_attempts = 0
+        repair_history: list[dict] = []
+        avoided_dependencies: list[str] = []
+        last_error_signature = ""
+        repeated_error_count = 0
+        while not exec_result.get("success") and code_to_execute and repair_attempts < MAX_CODE_REPAIR_ATTEMPTS:
+            error_summary = _summarize_execution_error(exec_result)
+            missing_module = error_summary.get("missing_module")
+            requirement = error_summary.get("requirement")
+            if missing_module and not requirement and missing_module not in avoided_dependencies:
+                avoided_dependencies.append(missing_module)
+
+            error_signature = (error_summary.get("stderr") or error_summary.get("stdout") or "")[-800:]
+            if error_signature and error_signature == last_error_signature:
+                repeated_error_count += 1
+                if repeated_error_count >= 2:
+                    repair_history.append({
+                        "attempt": repair_attempts,
+                        "success": False,
+                        "message": "连续两次出现相同错误，停止自动修复以避免循环。",
+                        "missing_module": missing_module,
+                    })
+                    break
+            else:
+                repeated_error_count = 0
+                last_error_signature = error_signature
+
+            repair_attempts += 1
+            if missing_module and not requirement:
+                yield _sse_message({
+                    "type": "status",
+                    "stage": "execute",
+                    "message": f"🔁 正在重写代码以避开不可用依赖 {missing_module}（第 {repair_attempts}/{MAX_CODE_REPAIR_ATTEMPTS} 次）...",
+                })
+            else:
+                yield _sse_message({
+                    "type": "status",
+                    "stage": "execute",
+                    "message": f"🛠️ 执行失败，正在自动修复代码（第 {repair_attempts}/{MAX_CODE_REPAIR_ATTEMPTS} 次）...",
+                })
+
+            history_text = "\n\n".join(
+                f"尝试 {item.get('attempt')}: success={item.get('success')} missing={item.get('missing_module')}\nstdout:\n{item.get('stdout', '')}\nstderr:\n{item.get('stderr', '')}\nmessage:\n{item.get('message', '')}"
+                for item in repair_history[-3:]
+            ) or "（暂无历史修复记录）"
+            dependency_note = _build_dependency_avoidance_note(missing_module)
+            repair_prompt = f"""下面的 Python 数据分析代码执行失败。请根据当前错误和历史错误修复它，并只在 `<python_code_block>` 标签中返回完整可执行代码。
 
 用户问题：{req.query}
 任务模式：{mode}
@@ -1138,31 +1616,102 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id
 读取方式：
 {schema_block}
 
-原代码：
+当前代码：
 ```python
 {code_to_execute}
 ```
 
-stdout:
-{exec_result.get('stdout', '')[:2000]}
+当前 stdout:
+{error_summary.get('stdout', '')}
 
-stderr:
-{exec_result.get('stderr', '')[:3000]}
+当前 stderr:
+{error_summary.get('stderr', '')}
 
-要求：保留原分析目标；禁止硬编码绝对路径；产物保存到 GENERATED_DIR；表格/数据库使用 load_data(...)，PDF 使用 load_pdf(...)；不要 print 大表/全文；图表最多 3 张且先聚合/采样。"""
+历史修复记录：
+{history_text}
+
+依赖修复状态：
+{json.dumps(exec_result.get('dependency_repair'), ensure_ascii=False) if exec_result.get('dependency_repair') else '无'}
+{dependency_note}
+
+硬性要求：
+1. 保留原分析目标；如果无法完全实现，给出更简单但有用的近似分析，避免继续失败。
+2. 禁止硬编码绝对路径；表格/数据库使用 load_data(...)，PDF 使用 load_pdf(...)，SQLite 表可用 list_sqlite_tables(...）。
+3. 所有产物保存到 GENERATED_DIR；不要读取 GENERATED_DIR/UPLOAD_DIR 之外的业务文件。
+4. 禁止网络请求；禁止 subprocess/multiprocessing/joblib 并行；禁止读取系统环境变量或项目 .env。
+5. 不要使用非白名单缺失依赖；优先使用 pandas、numpy、scipy、sklearn、statsmodels、matplotlib、seaborn、plotly、duckdb、polars、openpyxl、pyarrow、PyMuPDF、pypdf、altair、networkx、missingno、wordcloud、rapidfuzz、pyjanitor、jieba、opencc。
+6. 不要 print 大表/全文；图表最多 3 张，先聚合/采样再绘图。
+7. 必须返回完整可执行代码，并放在 `<python_code_block>` 标签内。"""
             try:
                 repair_resp = llm.invoke([
-                    {"role": "system", "content": "你是严谨的 Python 调试专家。"},
+                    {"role": "system", "content": "你是严谨的 Python 调试专家。优先让代码在受限沙箱中成功运行，不要引入不可用依赖。"},
                     {"role": "user", "content": repair_prompt},
                 ])
                 repair_text = repair_resp.content if hasattr(repair_resp, 'content') else str(repair_resp)
                 repaired_code = _extract_python_code(repair_text)
-                if repaired_code and repaired_code.strip() != code_to_execute.strip():
-                    code_to_execute = repaired_code
-                    repaired = True
-                    exec_result = execute_code(code_to_execute, user_id=user_id)
+                if not repaired_code:
+                    repair_history.append({
+                        "attempt": repair_attempts,
+                        "success": False,
+                        "message": "模型没有返回可执行修复代码。",
+                        "stdout": error_summary.get("stdout", ""),
+                        "stderr": error_summary.get("stderr", ""),
+                        "missing_module": missing_module,
+                    })
+                    continue
+                if repaired_code.strip() == code_to_execute.strip():
+                    repair_history.append({
+                        "attempt": repair_attempts,
+                        "success": False,
+                        "message": "模型返回的修复代码与当前代码相同。",
+                        "stdout": error_summary.get("stdout", ""),
+                        "stderr": error_summary.get("stderr", ""),
+                        "missing_module": missing_module,
+                    })
+                    continue
+                if missing_module and not requirement and _code_imports_forbidden_module(repaired_code, missing_module):
+                    repair_history.append({
+                        "attempt": repair_attempts,
+                        "success": False,
+                        "message": f"修复代码仍然导入不可用依赖 {missing_module}，未执行。",
+                        "stdout": error_summary.get("stdout", ""),
+                        "stderr": error_summary.get("stderr", ""),
+                        "missing_module": missing_module,
+                    })
+                    exec_result = {
+                        "success": False,
+                        "stdout": "",
+                        "stderr": f"修复代码仍然导入不可用依赖 {missing_module}",
+                        "plots": [],
+                        "generated_files": [],
+                        "dependency_repair": exec_result.get("dependency_repair"),
+                    }
+                    continue
+
+                code_to_execute = repaired_code
+                repaired = True
+                exec_result = execute_code(code_to_execute, user_id=user_id)
+                next_summary = _summarize_execution_error(exec_result)
+                repair_history.append({
+                    "attempt": repair_attempts,
+                    "success": bool(exec_result.get("success")),
+                    "message": "修复代码执行成功" if exec_result.get("success") else "修复代码执行后仍失败",
+                    "stdout": next_summary.get("stdout", ""),
+                    "stderr": next_summary.get("stderr", ""),
+                    "missing_module": next_summary.get("missing_module"),
+                })
+                if exec_result.get("success"):
+                    yield _sse_message({"type": "status", "stage": "execute", "message": "✅ 自动修复成功，正在生成报告..."})
+                    break
             except Exception as repair_exc:
-                logger.warning(f"OmniData repair attempt failed: {repair_exc}")
+                logger.warning(f"OmniData repair attempt {repair_attempts} failed: {repair_exc}")
+                repair_history.append({
+                    "attempt": repair_attempts,
+                    "success": False,
+                    "message": f"修复调用失败: {repair_exc}",
+                    "missing_module": missing_module,
+                })
+                break
 
         yield _sse_message({
             "type": "stage",
@@ -1174,6 +1723,11 @@ stderr:
             "generated_files": exec_result.get("generated_files", []),
             "executable_code": code_to_execute,
             "repaired": repaired,
+            "dependency_repaired": dependency_repaired,
+            "dependency_repair": exec_result.get("dependency_repair"),
+            "repair_attempts": repair_attempts,
+            "repair_history": repair_history,
+            "avoided_dependencies": avoided_dependencies,
         })
 
         # ── Stage 3: Report ──
@@ -1297,6 +1851,217 @@ def download_generated(
     if not os.path.exists(safe_path):
         raise HTTPException(status_code=404, detail="文件不存在")
     return FileResponse(safe_path, filename=filename)
+
+
+# ──────────── PDF OCR & Table Extraction ────────────
+
+class ExtractTablesRequest(BaseModel):
+    filename: str
+    max_pages: Optional[int] = 30
+    use_ocr: Optional[bool] = None  # None = auto, True = force OCR, False = no OCR
+
+
+@router.post("/extract-tables")
+def extract_pdf_tables(
+    req: ExtractTablesRequest,
+    current_user: User = Depends(get_user_from_token),
+):
+    """专门提取 PDF 中的表格，支持 OCR 处理扫描件"""
+    upload_dir = get_user_upload_dir(current_user.id)
+    path = _resolve_under(upload_dir, req.filename)
+
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    if os.path.splitext(req.filename)[1].lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="仅支持 PDF 文件")
+
+    max_pages = max(1, min(req.max_pages or 30, PDF_MAX_PAGES))
+    use_ocr = req.use_ocr
+
+    # 先尝试文本方式提取
+    tables = []
+    used_ocr = False
+    page_count = 0
+    text_extracted = ""
+
+    try:
+        import fitz
+        doc = fitz.open(path)
+        page_count = doc.page_count
+
+        if use_ocr is not True:
+            for page_index in range(min(max_pages, len(doc))):
+                page = doc.load_page(page_index)
+                try:
+                    page_tables = page.find_tables()
+                    if page_tables and page_tables.tables:
+                        for tbl_idx, tbl in enumerate(page_tables.tables):
+                            try:
+                                df = tbl.to_pandas()
+                                tables.append({
+                                    "page": page_index + 1,
+                                    "table_index": tbl_idx,
+                                    "headers": df.columns.tolist(),
+                                    "data": df.values.tolist(),
+                                    "markdown": df.to_markdown(index=False),
+                                    "html": df.to_html(index=False),
+                                })
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+
+            # 检查是否提取到了文本
+            first_page_text = doc[0].get_text() if doc else ""
+            text_extracted = first_page_text.strip()
+
+        doc.close()
+    except Exception as e:
+        logger.warning(f"PyMuPDF 表格提取失败: {e}")
+
+    # 如果没有提取到表格或需要强制 OCR，且 OCR 服务可用
+    need_ocr = (use_ocr is True) or (not tables and not text_extracted and use_ocr is not False)
+    if need_ocr and ocr_service.available:
+        logger.info(f"  [OCR] 对 {req.filename} 使用 DeepSeek-OCR 提取表格...")
+        try:
+            ocr_result = ocr_service.extract_pdf_with_ocr(path, max_pages)
+            used_ocr = True
+            page_count = ocr_result.get("page_count", page_count)
+
+            for page in ocr_result.get("pages", []):
+                page_tables = page.get("tables", [])
+                for idx, table in enumerate(page_tables):
+                    if table:
+                        tables.append({
+                            "page": page["page_num"],
+                            "table_index": idx,
+                            "headers": table[0] if table else [],
+                            "data": table[1:] if len(table) > 1 else [],
+                            "markdown": "\n".join(["|".join(row) for row in table]),
+                        })
+        except Exception as e:
+            logger.warning(f"OCR 表格提取失败: {e}")
+
+    return {
+        "success": True,
+        "filename": req.filename,
+        "page_count": page_count,
+        "pages_read": min(max_pages, page_count),
+        "table_count": len(tables),
+        "used_ocr": used_ocr,
+        "tables": tables,
+        "message": f"成功提取 {len(tables)} 个表格" if tables else "未检测到表格",
+    }
+
+
+# ──────────── 线上文件搜索 ────────────
+
+class SearchFileRequest(BaseModel):
+    query: str
+    file_type: Optional[str] = None  # pdf/csv/excel/json/None
+    max_results: Optional[int] = 5
+
+
+class DownloadFileRequest(BaseModel):
+    url: str
+
+
+@router.post("/search-files")
+def search_online_files(
+    req: SearchFileRequest,
+    current_user: User = Depends(get_user_from_token),
+):
+    """搜索线上可分析的文件"""
+    try:
+        searcher = get_web_file_searcher()
+        files = searcher.search_files(
+            query=req.query,
+            file_type=req.file_type,
+            max_results=req.max_results or 5
+        )
+        return {
+            "success": True,
+            "query": req.query,
+            "count": len(files),
+            "files": files
+        }
+    except Exception as e:
+        logger.error(f"线上搜索失败: {e}")
+        raise HTTPException(status_code=500, detail=f"搜索失败: {str(e)}")
+
+
+@router.post("/download-file")
+def download_online_file(
+    req: DownloadFileRequest,
+    current_user: User = Depends(get_user_from_token),
+):
+    """下载线上文件到用户工作区"""
+    try:
+        searcher = get_web_file_searcher()
+        upload_dir = get_user_upload_dir(current_user.id)
+        filename = searcher.download_file(req.url, upload_dir)
+
+        if filename:
+            return {
+                "success": True,
+                "filename": filename,
+                "message": "下载成功"
+            }
+        else:
+            raise HTTPException(status_code=400, detail="文件下载失败")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"文件下载失败: {e}")
+        raise HTTPException(status_code=500, detail=f"下载失败: {str(e)}")
+
+
+@router.post("/search-and-download")
+def search_and_download(
+    req: SearchFileRequest,
+    current_user: User = Depends(get_user_from_token),
+):
+    """搜索并自动下载最相关的文件"""
+    try:
+        searcher = get_web_file_searcher()
+        upload_dir = get_user_upload_dir(current_user.id)
+
+        files = searcher.search_files(
+            query=req.query,
+            file_type=req.file_type,
+            max_results=(req.max_results or 5) * 2
+        )
+
+        if not files:
+            return {
+                "success": False,
+                "query": req.query,
+                "message": "未找到可下载的文件"
+            }
+
+        # 下载前 3 个最相关的文件
+        downloaded = []
+        for file_info in files[:3]:
+            filename = searcher.download_file(file_info['url'], upload_dir)
+            if filename:
+                downloaded.append({
+                    "title": file_info['title'],
+                    "filename": filename,
+                    "url": file_info['url'],
+                    "file_type": file_info['file_type']
+                })
+
+        return {
+            "success": True,
+            "query": req.query,
+            "downloaded_count": len(downloaded),
+            "total_found": len(files),
+            "files": downloaded,
+            "message": f"成功下载 {len(downloaded)} 个文件" if downloaded else "文件下载失败"
+        }
+    except Exception as e:
+        logger.error(f"搜索下载失败: {e}")
+        raise HTTPException(status_code=500, detail=f"操作失败: {str(e)}")
 
 
 # ──────────── Cleanup ────────────
