@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/contexts/AuthContext";
 import LoginModal from "@/components/auth/LoginModal";
+import { checkPetPermission } from "@/lib/api/pet";
 import {
   ArrowRight,
   BarChart3,
@@ -16,7 +17,6 @@ import {
   Gauge,
   Layers3,
   LockKeyhole,
-  MessageSquareText,
   Play,
   ShieldCheck,
   Sparkles,
@@ -29,7 +29,6 @@ type LandingPageProps = {
   userName: string | null;
   onLogin: () => void;
   onOpenWorkspace: () => void;
-  onOpenClassic: () => void;
 };
 
 function InitializingScreen() {
@@ -80,29 +79,18 @@ function InitializingScreen() {
   );
 }
 
-function WorkspacePicker({ userName, onOpenWorkspace, onOpenClassic }: Pick<LandingPageProps, "userName" | "onOpenWorkspace" | "onOpenClassic">) {
+function WorkspacePicker({ userName, onOpenWorkspace }: Pick<LandingPageProps, "userName" | "onOpenWorkspace">) {
   const modes = [
     {
-      title: "新版工作区",
-      subtitle: "推荐用于文件上传、多数据源分析和结果复核",
+      title: "智能分析工作台",
+      subtitle: "一站式数据分析解决方案",
       detail: "三栏工作台会同时保留数据文件、Agent 执行过程、图表和报告，适合完整分析任务。",
-      action: "进入新版工作区",
+      action: "进入工作区",
       icon: Workflow,
       tone: "bg-[#7c3aed] text-white",
       surface: "border-[#7c3aed]/22 bg-white shadow-[0_24px_70px_rgba(124,58,237,0.16)]",
       onClick: onOpenWorkspace,
-      points: ["上传 CSV / Excel / JSON", "查看代码执行过程", "集中管理生成结果"],
-    },
-    {
-      title: "经典对话模式",
-      subtitle: "适合快速提问、查看历史会话和延续旧流程",
-      detail: "保留聊天式 BI 分析体验，适合不需要多面板操作的临时查询和历史会话复盘。",
-      action: "进入经典模式",
-      icon: MessageSquareText,
-      tone: "bg-slate-900 text-white",
-      surface: "border-[#d8dde7] bg-[#f8fafc] shadow-sm",
-      onClick: onOpenClassic,
-      points: ["自然语言提问", "历史会话侧栏", "快速生成图表"],
+      points: ["上传 CSV / Excel / JSON / PDF", "查看代码执行过程", "集中管理生成结果"],
     },
   ];
 
@@ -134,10 +122,10 @@ function WorkspacePicker({ userName, onOpenWorkspace, onOpenClassic }: Pick<Land
                   选择今天的分析入口
                 </div>
                 <h1 className="mt-6 max-w-xl text-2xl font-black leading-tight tracking-[-0.03em] sm:mt-7 sm:text-4xl">
-                  欢迎回来，选择你要进入的工作台。
+                  欢迎回来，准备开始数据分析。
                 </h1>
                 <p className="mt-5 max-w-lg text-sm leading-7 text-slate-300 sm:text-base">
-                  新版适合完整的数据分析流程，经典模式适合快速问答。两个入口共用同一套后端能力和账号体系。
+                  上传数据文件，用中文提出分析需求，系统将自动生成代码，执行分析并展示可视化结果。
                 </p>
               </div>
 
@@ -164,10 +152,10 @@ function WorkspacePicker({ userName, onOpenWorkspace, onOpenClassic }: Pick<Land
           <section className="rounded-[1.5rem] border border-[#e2e6ed] bg-white p-3 shadow-sm sm:rounded-[2rem] sm:p-5">
             <div className="mb-5 flex flex-col justify-between gap-3 border-b border-[#eef0f4] pb-5 sm:flex-row sm:items-end">
               <div>
-                <h2 className="text-xl font-black tracking-[-0.025em] sm:text-2xl">选择分析模式</h2>
-                <p className="mt-2 text-sm leading-6 text-[#5b6478]">根据任务复杂度选择入口，进入后可以随时回到首页切换。</p>
+                <h2 className="text-xl font-black tracking-[-0.025em] sm:text-2xl">开始分析</h2>
+                <p className="mt-2 text-sm leading-6 text-[#5b6478]">一站式完成数据分析全流程。</p>
               </div>
-              <span className="w-fit rounded-full bg-[#ede9fe] px-3 py-1.5 text-xs font-black text-[#6d28d9]">2 个可用入口</span>
+              <span className="w-fit rounded-full bg-[#ede9fe] px-3 py-1.5 text-xs font-black text-[#6d28d9]">智能分析入口</span>
             </div>
 
             <div className="grid gap-4">
@@ -214,7 +202,18 @@ function WorkspacePicker({ userName, onOpenWorkspace, onOpenClassic }: Pick<Land
   );
 }
 
-function LandingPage({ isLoggedIn, userName, onLogin, onOpenWorkspace, onOpenClassic }: LandingPageProps) {
+function LandingPage({ isLoggedIn, userName, onLogin, onOpenWorkspace }: LandingPageProps) {
+  const [hasPetPermission, setHasPetPermission] = useState(false);
+
+  // 检查宠物权限
+  useEffect(() => {
+    if (isLoggedIn) {
+      checkPetPermission()
+        .then((perm) => setHasPetPermission(perm.has_permission))
+        .catch(() => setHasPetPermission(false));
+    }
+  }, [isLoggedIn]);
+
   const pipeline = [
     { label: "读取数据", detail: "900 行订单样本", icon: FileSpreadsheet, state: "完成" },
     { label: "生成代码", detail: "Python 分析脚本", icon: Code2, state: "执行中" },
@@ -224,7 +223,7 @@ function LandingPage({ isLoggedIn, userName, onLogin, onOpenWorkspace, onOpenCla
   const bars = [54, 78, 46, 88, 64, 72, 58, 94, 70, 82, 52, 76];
 
   if (isLoggedIn) {
-    return <WorkspacePicker userName={userName} onOpenWorkspace={onOpenWorkspace} onOpenClassic={onOpenClassic} />;
+    return <WorkspacePicker userName={userName} onOpenWorkspace={onOpenWorkspace} />;
   }
 
   return (
@@ -248,10 +247,21 @@ function LandingPage({ isLoggedIn, userName, onLogin, onOpenWorkspace, onOpenCla
 
         <div className="flex items-center gap-3">
           {isLoggedIn ? (
-            <div className="hidden items-center gap-2 rounded-full border border-white/12 bg-white/8 px-4 py-2 text-sm font-semibold text-slate-100 shadow-sm sm:flex">
-              <ShieldCheck size={15} className="text-emerald-300" />
-              {userName || "已登录"}
-            </div>
+            <>
+              {hasPetPermission && (
+                <button
+                  type="button"
+                  onClick={() => window.open('/pet', '_blank')}
+                  className="hidden items-center gap-2 rounded-full border border-white/12 bg-white/8 px-4 py-2 text-sm font-semibold text-[#f0abfc] shadow-sm transition-all hover:bg-white/12 hover:text-[#f5d0fe] sm:flex"
+                >
+                  🐾 我的宠物
+                </button>
+              )}
+              <div className="hidden items-center gap-2 rounded-full border border-white/12 bg-white/8 px-4 py-2 text-sm font-semibold text-slate-100 shadow-sm sm:flex">
+                <ShieldCheck size={15} className="text-emerald-300" />
+                {userName || "已登录"}
+              </div>
+            </>
           ) : (
             <span className="hidden rounded-full border border-white/12 bg-white/8 px-4 py-2 text-xs font-semibold text-slate-200 sm:inline-flex">
               本地数据分析工作台
@@ -276,7 +286,7 @@ function LandingPage({ isLoggedIn, userName, onLogin, onOpenWorkspace, onOpenCla
           </p>
 
           {isLoggedIn ? (
-            <div className="mt-9 grid gap-3 sm:grid-cols-2">
+            <div className="mt-9 grid gap-3 sm:grid-cols-1">
               <button
                 type="button"
                 onClick={onOpenWorkspace}
@@ -285,25 +295,10 @@ function LandingPage({ isLoggedIn, userName, onLogin, onOpenWorkspace, onOpenCla
                 <span className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#ede9fe] text-[#7c3aed]">
                   <Workflow size={19} />
                 </span>
-                <span className="text-base font-black">打开新版工作区</span>
-                <span className="mt-2 text-sm leading-6 text-[#5b6478]">进入三栏工作台，上传文件、执行 Agent、预览生成结果。</span>
+                <span className="text-base font-black">智能分析工作台</span>
+                <span className="mt-2 text-sm leading-6 text-[#5b6478]">上传文件，用中文提问，查看代码执行过程，管理分析结果。</span>
                 <span className="mt-5 inline-flex items-center gap-1 text-sm font-black text-[#6d28d9]">
-                  进入工作区
-                  <ArrowRight size={15} className="transition-transform group-hover:translate-x-0.5" />
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={onOpenClassic}
-                className="group flex h-full flex-col items-start rounded-3xl border border-white/14 bg-white/10 p-5 text-left text-white shadow-[0_18px_55px_rgba(0,0,0,0.18)] transition-all duration-200 hover:-translate-y-0.5 hover:border-white/35 hover:bg-white/14 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a78bfa] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b1020] active:translate-y-0"
-              >
-                <span className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-sky-400/14 text-sky-200 ring-1 ring-sky-300/20">
-                  <MessageSquareText size={19} />
-                </span>
-                <span className="text-base font-black">打开经典对话</span>
-                <span className="mt-2 text-sm leading-6 text-slate-300">保留聊天式分析体验，适合快速提问和查看历史会话。</span>
-                <span className="mt-5 inline-flex items-center gap-1 text-sm font-black text-slate-100">
-                  进入经典模式
+                  开始分析
                   <ArrowRight size={15} className="transition-transform group-hover:translate-x-0.5" />
                 </span>
               </button>
@@ -497,7 +492,6 @@ export default function Home() {
         userName={user?.nickname || user?.username || null}
         onLogin={openLogin}
         onOpenWorkspace={() => router.push("/workspace")}
-        onOpenClassic={() => router.push("/classic")}
       />
       <LoginModal isOpen={loginOpen} onClose={() => setLoginOpen(false)} />
     </>

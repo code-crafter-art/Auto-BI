@@ -3,9 +3,14 @@
 import Image from "next/image";
 import React, { useState, useCallback, useEffect } from "react";
 import MarkdownText from "@/components/chat/MarkdownText";
-import { Play, Code2, Copy, Check, StopCircle, ArrowLeft, Download, FileText, Sparkles, History, PlusCircle } from "lucide-react";
+import { Play, Code2, Copy, Check, StopCircle, Download, FileText, Sparkles, History, PlusCircle, Cat } from "lucide-react";
 import { omniDownloadGeneratedFile } from "@/lib/api/client";
 import type { ChatMessage, OmniArtifactRef, OmniMode, OmniOutputType, OmniTaskOptions, StageId, StageStatus } from "./types";
+
+// 🎉 彩蛋系统导入
+import AchievementPopup from "@/components/fun/AchievementPopup";
+import SecretResponse from "@/components/fun/SecretResponse";
+import { checkSecretCommand, unlockAchievement, incrementQueryCount, recordQueryTime, Achievement } from "@/lib/fun/easterEggs";
 
 interface PipelineStage {
   id: StageId;
@@ -42,6 +47,7 @@ interface PipelinePanelProps {
   sessionId?: string | null;
   onNewSession?: () => void;
   onOpenHistory?: () => void;
+  hasPetPermission?: boolean;
 }
 
 async function downloadArtifact(filename: string) {
@@ -142,6 +148,7 @@ export default function PipelinePanel({
   sessionId,
   onNewSession,
   onOpenHistory,
+  hasPetPermission,
 }: PipelinePanelProps) {
   const [query, setQuery] = useState("");
   const [selectedMode, setSelectedMode] = useState<OmniMode>("analysis");
@@ -149,6 +156,10 @@ export default function PipelinePanel({
   const [editedCode, setEditedCode] = useState("");
   const [copied, setCopied] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  // 🎉 彩蛋系统状态
+  const [achievementPopup, setAchievementPopup] = useState<Achievement | null>(null);
+  const [secretResponse, setSecretResponse] = useState<{ effect: string; message: string; emoji: string } | null>(null);
 
   // Update edited code whenever new executable code arrives
   React.useEffect(() => {
@@ -160,8 +171,30 @@ export default function PipelinePanel({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!query.trim() || loading) return;
+
+    // 🎉 检查秘密指令
+    const secretCheck = checkSecretCommand(query.trim());
+    if (secretCheck.found && secretCheck.result) {
+      setSecretResponse(secretCheck.result);
+
+      // 解锁对应的成就
+      if (query.trim() === '/secret') unlockAchievement('curious_cat');
+      if (query.trim() === '/coffee') unlockAchievement('coffee_lover');
+      if (query.trim() === '/redpill') unlockAchievement('matrix_fan');
+      if (query.trim() === '/dance') unlockAchievement('party_animal');
+
+      setQuery("");
+      return;
+    }
+
+    // 正常查询流程
     const effectiveOutputType: OmniOutputType = selectedMode === "transform" && outputType === "auto" ? "table" : outputType;
     onSendMessage(query.trim(), { mode: selectedMode, outputType: effectiveOutputType });
+
+    // 🎉 记录查询次数并检查成就
+    incrementQueryCount();
+    recordQueryTime();
+
     setQuery("");
   };
 
@@ -207,13 +240,7 @@ export default function PipelinePanel({
       <div className="bg-white border-b border-[#e2e6ed] px-3 pt-2.5 pb-2 shadow-sm sm:px-4 sm:pt-3">
         {/* Top bar: version switcher only - Profile moved to Sidebar */}
         <div className="flex justify-between items-center -mt-1 mb-1 gap-2">
-          <a
-            href="/classic"
-            className="flex items-center gap-1 text-[10px] text-slate-400 hover:text-[#7c3aed] transition-colors px-1.5 py-1 rounded hover:bg-[#ede9fe]/30"
-          >
-            <ArrowLeft size={10} />
-            经典版
-          </a>
+          {/* 旧版入口已移除 */}
           <div className="flex items-center gap-1.5">
             {sessionId && (
               <span className="hidden rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 sm:inline-flex" title={sessionId}>
@@ -241,6 +268,18 @@ export default function PipelinePanel({
               >
                 <PlusCircle size={11} />
                 新上下文
+              </button>
+            )}
+            {/* 🐾 宠物入口 - 仅对有权限用户显示 */}
+            {hasPetPermission && (
+              <button
+                type="button"
+                onClick={() => window.open('/pet', '_blank')}
+                className="inline-flex items-center gap-1 rounded-full bg-[#fdf4ff] px-2 py-1 text-[10px] text-[#a855f7] transition-all hover:bg-[#fae8ff] hover:text-[#9333ea]"
+                title="打开你的数据精灵宠物"
+              >
+                <span>🐾</span>
+                <span>我的宠物</span>
               </button>
             )}
           </div>
@@ -649,6 +688,21 @@ export default function PipelinePanel({
           </div>
         </form>
       </div>
+
+      {/* 🎉 彩蛋系统组件 */}
+      <AchievementPopup
+        achievement={achievementPopup}
+        onClose={() => setAchievementPopup(null)}
+      />
+
+      {secretResponse && (
+        <SecretResponse
+          effect={secretResponse.effect}
+          message={secretResponse.message}
+          emoji={secretResponse.emoji}
+          onComplete={() => setSecretResponse(null)}
+        />
+      )}
 
     </div>
   );

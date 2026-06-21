@@ -35,11 +35,12 @@ def get_auth_db():
 
 
 def init_auth_db():
-    """初始化用户登录数据库表"""
+    """初始化用户登录数据库表（包括宠物系统）"""
     import models.user
+    import models.pet
 
     AuthBase.metadata.create_all(bind=auth_engine)
-    logger.info("用户登录数据库表初始化完成")
+    logger.info("用户登录数据库表（含宠物系统）初始化完成")
 
 
 def migrate_users_from_business_db_if_needed():

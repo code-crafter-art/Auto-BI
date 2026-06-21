@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Eye, FileText, X } from 'lucide-react';
 import PipelinePanel from '@/components/omni/PipelinePanel';
+import FloatingPet from '@/components/pet/FloatingPet';
+import { usePet } from '@/lib/hooks/usePet';
 import WorkspacePanel from '@/components/omni/WorkspacePanel';
 import InspectorPanel from '@/components/omni/InspectorPanel';
 import GeneratedResultsPanel from '@/components/omni/GeneratedResultsPanel';
@@ -101,6 +103,7 @@ function historyMessageToWorkspaceMessage(message: ChatHistoryMessage): ChatMess
 export default function OmniPage() {
   const router = useRouter();
   const { user, isInitialized, token } = useAuth();
+  const { hasPermission, petData } = usePet();
   const authHeaders = useCallback((): Record<string, string> => {
     if (!token) return {};
     return { Authorization: `Bearer ${token}` };
@@ -731,6 +734,7 @@ export default function OmniPage() {
           sessionId={currentSessionId}
           onNewSession={handleNewWorkspaceSession}
           onOpenHistory={() => setHistoryOpen(true)}
+          hasPetPermission={hasPermission}
         />
       </div>
 
@@ -888,6 +892,13 @@ export default function OmniPage() {
           </div>
         )}
       </div>
+
+      {/* 🐾 悬浮宠物 */}
+      <FloatingPet
+        petInfo={petData}
+        hasPermission={hasPermission}
+        onOpenPetPage={() => window.open('/pet', '_blank')}
+      />
     </div>
   );
 }

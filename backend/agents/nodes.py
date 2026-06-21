@@ -271,10 +271,35 @@ def executor_node(state: AgentState) -> dict:
 # 6. Analyst Node — 图表 + 洞察生成
 # ─────────────────────────────────────────────
 def analyst_node(state: AgentState) -> dict:
-    """生成 ECharts 图表配置 + 业务洞察"""
+    """生成 ECharts 图表配置 + 业务洞察 / 网络搜索摘要"""
     allowed_types = {"bar", "line", "pie", "scatter", "area", "radar", "funnel", "treemap", "heatmap", "candlestick", "boxplot"}
     sql_result = state.get("sql_result", [])
+    web_context = state.get("web_context", "")
 
+    # 情况1: 纯网络搜索结果（没有SQL数据）
+    if web_context and not sql_result:
+        logger.info(f"  [Analyst] 基于网络搜索结果生成摘要")
+        try:
+            sys_msg = SystemMessage(f"""你是专业的信息分析专家。请基于以下网络搜索结果，为用户生成一份简洁、条理清晰的摘要报告。
+
+搜索结果:
+{web_context}
+
+用户原始问题: {state.get('query', '')}
+
+要求:
+1. 先给出核心结论（1-2句话）
+2. 然后分点列出关键信息（3-5条）
+3. 最后给出参考价值说明
+4. 输出格式为纯文本，不需要 JSON 包裹""")
+
+            resp = get_llm().invoke([sys_msg])
+            return {"charts": [], "insights": resp.content.strip()}
+        except Exception as e:
+            logger.warning(f"  [Analyst] 搜索摘要生成失败: {e}")
+            return {"charts": [], "insights": web_context}
+
+    # 情况2: 常规 SQL 数据分析（原有逻辑）
     if not sql_result:
         return {"charts": [], "insights": "查询结果为空，无法生成可视化图表。"}
 
@@ -338,7 +363,28 @@ def analyst_node(state: AgentState) -> dict:
     resp = get_llm().invoke([sys_msg, human_msg])
 
     try:
-        content = resp.content.replace("```json", "").replace("```", "").strip()
+        content = resp.content
+
+        # 增强的JSON解析：处理各种边缘情况
+        content = content.strip()
+
+        # 找到第一个 { 和匹配的最后一个 }，处理LLM可能输出的额外内容
+        start = content.find('{')
+        if start >= 0:
+            brace_count = 0
+            end = -1
+            for i, char in enumerate(content[start:]):
+                if char == '{':
+                    brace_count += 1
+                elif char == '}':
+                    brace_count -= 1
+                    if brace_count == 0:
+                        end = start + i
+                        break
+            if end >= 0:
+                content = content[start:end+1]
+
+        # 解析
         data = json.loads(content)
 
         charts = data.get("charts", [])

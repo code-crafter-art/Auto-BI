@@ -4,7 +4,7 @@ import { getApiBaseUrl, getOmniUploadApiBaseUrlCandidates } from "@/lib/config";
 import { normalizeAnalyzeResponse } from "./normalize";
 import type { AnalyzeRequest, AnalyzeResponse, ChatSessionDetail, ChatSessionSummary, HealthResponse, LLMSettingsResponse, StreamEvent } from "./types";
 
-const apiClient = axios.create({
+export const apiClient = axios.create({
   baseURL: getApiBaseUrl(),
   timeout: 120000,
 });

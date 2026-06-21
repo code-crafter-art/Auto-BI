@@ -99,7 +99,7 @@ export default function LoginModal({ isOpen, onClose }: LoginModalProps) {
                 确认身份后，再选择分析模式。
               </h2>
               <p className="mt-4 max-w-sm text-sm leading-7 text-[#5b6478]">
-                登录完成后，可继续选择新版工作区或经典对话模式。
+                登录完成后，即可开始智能数据分析。
               </p>
             </div>
 
@@ -128,7 +128,7 @@ export default function LoginModal({ isOpen, onClose }: LoginModalProps) {
               </h2>
               <p className="mt-2 max-w-md text-sm leading-6 text-[#5b6478]">
                 {isLogin
-                  ? '登录后选择新版工作区或经典对话模式。'
+                  ? '登录后即可开始智能数据分析。'
                   : '创建账号后即可登录，后续分析文件和生成结果会归档到你的账号。'}
               </p>
             </div>

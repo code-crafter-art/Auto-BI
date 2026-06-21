@@ -22,6 +22,20 @@ function normalizePythonCodeBlocks(text: string) {
     .replace(/<python_code_block>\s*([\s\S]*)$/gi, (_match, code: string) => toFence(code));
 }
 
+function stripGeneratedImageMarkdown(text: string) {
+  return text
+    // 移除整行的 markdown 图片语法
+    .replace(/^\s*!\[[^\]\n]*(?:图|Figure|Fig\.)\s*\d+[^\]\n]*\]\([^\)\n]*\)\s*$/gim, "")
+    .replace(/^\s*!\[[^\]\n]*\]\((?:\.\/?|\/)?(?:[\w.()\-一-鿿% ]+\.(?:png|jpe?g|gif|svg|webp|bmp))\)\s*$/gim, "")
+    // 移除行内的任何 markdown 图片语法（避免残留）
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    // 移除任何 HTML img 标签
+    .replace(/<img[^>]*>/gi, "")
+    // 清理可能残留的单独图片标记字符
+    .replace(/^!$/gm, "")
+    .replace(/\n{3,}/g, "\n\n");
+}
+
 function normalizePlainTextTables(text: string) {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const result: string[] = [];
@@ -73,7 +87,7 @@ function normalizePlainTextTables(text: string) {
 }
 
 export default function MarkdownText({ text }: MarkdownTextProps) {
-  const normalizedText = normalizePlainTextTables(normalizePythonCodeBlocks(text));
+  const normalizedText = normalizePlainTextTables(stripGeneratedImageMarkdown(normalizePythonCodeBlocks(text)));
 
   return (
     <div className="markdown-body">
@@ -124,6 +138,14 @@ export default function MarkdownText({ text }: MarkdownTextProps) {
               {children}
             </a>
           ),
+          // 完全禁止图片渲染，避免损坏的图标显示
+          img: ({ alt, src }) => {
+            // 如果有 alt 文本且看起来像图表标题，只显示文本
+            if (alt && /图|图表|Figure|Fig/i.test(alt)) {
+              return <span className="text-slate-600 text-sm">{alt}</span>;
+            }
+            return null;
+          },
         }}
       >
         {normalizedText}

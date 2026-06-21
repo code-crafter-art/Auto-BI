@@ -32,12 +32,14 @@ backend/chroma_data/
 mysql_data/
 
 # ──────────── Logs / Runtime outputs ────────────
+logs/
 *.log
 *.out
 *_out.txt
 backend/backend.log
 frontend/frontend.log
 workspaces/
+backend/workspaces/
 static/avatars/
 backend/static/avatars/
 
@@ -54,6 +56,11 @@ backend/uploaded/
 !frontend/public/**/*.jpg
 !frontend/src/**/*.png
 !frontend/src/**/*.jpg
+
+# ──────────── Local assistant / backup files ────────────
+.claude/
+*.bak
+*.bak/
 
 # ──────────── IDE / OS ────────────
 .idea/

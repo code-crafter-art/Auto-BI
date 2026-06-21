@@ -33,6 +33,7 @@ from services.chat_history_service import (
 from services.data_profiler import data_profiler as profiler
 from services.code_sandbox import start_cleanup_thread
 from services.rag_service import rag_service
+from services.pet import pet_service
 
 # ============ 日志 ============
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -117,6 +118,7 @@ async def lifespan(app: FastAPI):
 from routers import auth
 from routers import chat_history
 from routers import omni_data
+from routers import pet
 
 app = FastAPI(
     title="Auto-BI 智能业务数据分析工作站",
@@ -128,6 +130,7 @@ app = FastAPI(
 app.include_router(auth.router)
 app.include_router(chat_history.router)
 app.include_router(omni_data.router)
+app.include_router(pet.router)
 
 # 提供静态文件（头像等）
 import os
@@ -260,6 +263,14 @@ async def analyze(
         final_state = app_graph.invoke(initial_state, {"recursion_limit": 15})
         result = _final_state_to_response(final_state)
         append_assistant_message(chat_db, session, result)
+
+        # 宠物系统：分析完成后给宠物加经验
+        pet_result = pet_service.on_analysis_complete(chat_db, current_user.id, success=result["success"])
+        if pet_result.get("success", False):
+            result["pet_message"] = pet_result.get("message", "")
+            if "special_event" in pet_result:
+                result["pet_special_event"] = pet_result["special_event"]
+
         return AnalysisResponse(**result, session_id=session.id)
 
     except Exception as e:
@@ -310,6 +321,14 @@ async def analyze_stream(
 
             result = _final_state_to_response(final_state)
             append_assistant_message_by_session_id(user_id, session_id, result)
+
+            # 宠物系统：分析完成后给宠物加经验
+            pet_result = pet_service.on_analysis_complete(chat_db, user_id, success=result["success"])
+            if pet_result.get("success", False):
+                result["pet_message"] = pet_result.get("message", "")
+                if "special_event" in pet_result:
+                    result["pet_special_event"] = pet_result["special_event"]
+
             yield f"data: {json.dumps({'type': 'result', 'session_id': session_id, **result})}\n\n"
 
         except Exception as e:

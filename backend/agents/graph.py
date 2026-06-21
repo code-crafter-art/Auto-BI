@@ -109,7 +109,8 @@ def compile_graph():
     )
 
     # 标准链路
-    workflow.add_edge("web_search_node", "rag_node")
+    # web_search 之后直接进入 analyst_node，用搜索结果生成洞察，无需查数据库
+    workflow.add_edge("web_search_node", "analyst_node")
     workflow.add_edge("rag_node", "text2sql_node")
     workflow.add_edge("text2sql_node", "validator_node")
 
