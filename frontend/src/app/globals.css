@@ -1,43 +1,87 @@
 @import "tailwindcss";
 
-/* ===== Design System: Professional BI (Ink Blue + Neutral Slate) ===== */
-/* 语义 token：供新代码用 bg-brand / text-ink / border-edge 等 utility。 */
-/* 样板文件同时直接使用 Tailwind 原生 blue/slate 色阶（值与下方一致）。 */
-@theme {
-  --color-brand: #2563eb;        /* blue-600 主色 */
-  --color-brand-strong: #1d4ed8; /* blue-700 hover/深色 */
-  --color-brand-soft: #eff6ff;   /* blue-50 浅底 */
-  --color-brand-weak: #60a5fa;   /* blue-400 弱强调 */
-  --color-canvas: #f8fafc;       /* slate-50 画布 */
-  --color-surface: #ffffff;      /* 卡片表面 */
-  --color-edge: #e2e8f0;         /* slate-200 边框 */
-  --color-edge-soft: #f1f5f9;    /* slate-100 浅边框 */
-  --color-ink: #0f172a;          /* slate-900 正文 */
-  --color-ink-secondary: #64748b;/* slate-500 次要 */
-  --color-ink-muted: #94a3b8;    /* slate-400 弱文字 */
-  --color-positive: #16a34a;     /* green-600 成功态 */
+@theme inline {
+  --font-sans: var(--font-geist-sans), -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-:root {
-  /* 兼容旧引用：值同步为墨蓝/中性灰 */
-  --frost-light: #f8fafc;
-  --frost-mid: #eef2f7;
-  --ice-light: #eff6ff;
-  --ice-mid: #dbeafe;
-  --brand-electric: #2563eb;
-  --brand-glow: #60a5fa;
-  --brand-subtle: #eff6ff;
-  --surface-white: #ffffff;
-  --border-subtle: #e2e8f0;
-  --border-light: #f1f5f9;
-  --text-primary: #0f172a;
-  --text-secondary: #64748b;
-  --text-muted: #94a3b8;
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-md: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #fbfbfd;
+    color: #09090b;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
 }
 
-/* ===== Smooth Scrollbar ===== */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Soft luminous hero aurora (restrained sapphire / sky / indigo mist) */
+.hero-atmosphere {
+  background:
+    radial-gradient(62% 52% at 50% 0%, rgba(37, 99, 235, 0.11) 0%, rgba(99, 102, 241, 0.06) 40%, transparent 72%),
+    radial-gradient(38% 36% at 18% 22%, rgba(14, 165, 233, 0.08) 0%, transparent 68%),
+    radial-gradient(38% 36% at 84% 18%, rgba(16, 185, 129, 0.06) 0%, transparent 68%);
+}
+
+/* Architectural dot matrix with radial mask */
+.bg-dot-grid {
+  background-image: radial-gradient(rgba(15, 23, 42, 0.11) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Subtle hairline grid background */
+.bg-hairline-grid {
+  background-image:
+    linear-gradient(to right, rgba(15, 23, 42, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.04) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+/* Double-bezel product showcase frame */
+.bezel-outer {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.85) 0%, rgba(244, 245, 248, 0.65) 100%);
+  box-shadow:
+    0 0 0 1px rgba(15, 23, 42, 0.06),
+    0 24px 72px -18px rgba(15, 23, 42, 0.14),
+    0 8px 24px -10px rgba(37, 99, 235, 0.08);
+  backdrop-filter: blur(12px);
+}
+
+.bezel-inner {
+  box-shadow:
+    0 0 0 1px rgba(15, 23, 42, 0.07),
+    0 1px 0 rgba(255, 255, 255, 0.9) inset;
+}
+
+/* Elevated spotlight behind workspace empty state */
+.workspace-spotlight {
+  background: radial-gradient(
+    46% 42% at 50% 34%,
+    rgba(37, 99, 235, 0.06) 0%,
+    rgba(14, 165, 233, 0.03) 42%,
+    transparent 74%
+  );
+}
+
+/* Dark editorial CTA glow */
+.dark-cta-glow {
+  background:
+    radial-gradient(60% 70% at 50% 0%, rgba(59, 130, 246, 0.24) 0%, rgba(99, 102, 241, 0.08) 45%, transparent 72%),
+    linear-gradient(180deg, #0d1220 0%, #090c14 100%);
+}
+
+/* Quiet thin scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -46,16 +90,14 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
-  border-radius: 3px;
+  background: rgba(161, 161, 170, 0.4);
+  border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: rgba(113, 113, 122, 0.65);
 }
 
-/* ===== Animations ===== */
-/* 注意：装饰性动画（pulse-dot/border-glow/progress/rotate-dash）保留定义，
-   以免破坏未改造页面；样板页面不再使用它们。 */
+/* Subtle functional animations */
 @keyframes fade-in-up {
   from {
     opacity: 0;
@@ -70,51 +112,19 @@
   from { opacity: 0; }
   to { opacity: 1; }
 }
-@keyframes pulse-dot {
-  0%, 100% { opacity: 0.4; transform: scale(1); }
-  50% { opacity: 1; transform: scale(1.1); }
-}
-@keyframes shimmer {
-  0% { background-position: -200% 0; }
-  100% { background-position: 200% 0; }
-}
-@keyframes border-glow {
-  0%, 100% { border-color: rgba(37, 99, 235, 0.3); }
-  50% { border-color: rgba(37, 99, 235, 0.6); }
-}
-@keyframes progress {
-  0% { transform: translateX(-100%); }
-  50% { transform: translateX(0%); }
-  100% { transform: translateX(100%); }
-}
-@keyframes rotate-dash {
-  0% { transform: rotate(0deg); }
-  100% { transform: rotate(360deg); }
+@keyframes subtle-float {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-3px); }
 }
 
 .animate-fade-in-up {
-  animation: fade-in-up 0.25s ease-out forwards;
+  animation: fade-in-up 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 .animate-fade-in {
   animation: fade-in 0.2s ease-out forwards;
 }
-.animate-pulse-dot {
-  animation: pulse-dot 1.5s ease-in-out infinite;
-}
-.animate-shimmer {
-  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.4), transparent);
-  background-size: 200% 100%;
-  animation: shimmer 2s infinite;
-}
-.animate-border-glow {
-  animation: border-glow 2s ease-in-out infinite;
-}
-.animate-progress {
-  animation: progress 1.8s ease-in-out infinite;
-  width: 40%;
-}
-.animate-rotate-dash {
-  animation: rotate-dash 2s linear infinite;
+.animate-subtle-float {
+  animation: subtle-float 6s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -124,119 +134,44 @@
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-  }
-
-  .animate-ping,
-  .animate-pulse,
-  .animate-spin,
-  .animate-fade-in-up,
-  .animate-fade-in,
-  .animate-pulse-dot,
-  .animate-shimmer,
-  .animate-border-glow,
-  .animate-progress,
-  .animate-rotate-dash {
-    animation: none !important;
   }
 }
 
-/* ===== Glass morphism utility（保留，未改造页面可能使用） ===== */
-.glass {
-  background: rgba(255, 255, 255, 0.7);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.5);
+/* Editorial Markdown rhythm */
+.markdown-body > :first-child {
+  margin-top: 0;
 }
-.glass-strong {
-  background: rgba(255, 255, 255, 0.85);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(255, 255, 255, 0.6);
+.markdown-body > :last-child {
+  margin-bottom: 0;
 }
 
-/* ===== Chat bubble tails ===== */
-.bubble-tail-user::after {
-  content: '';
-  position: absolute;
-  bottom: 0;
-  right: -6px;
-  width: 12px;
-  height: 12px;
-  background: #2563eb;
-  clip-path: polygon(0 0, 0% 100%, 100% 0);
-}
-.bubble-tail-assistant::after {
-  content: '';
-  position: absolute;
-  bottom: 0;
-  left: -6px;
-  width: 12px;
-  height: 12px;
-  background: white;
-  clip-path: polygon(100% 0, 0% 100%, 100% 100%);
-}
-
-/* ===== Resizable Panel Handles ===== */
-.resize-handle {
-  position: relative;
-  width: 4px;
-  cursor: col-resize;
-  background: transparent;
-  flex-shrink: 0;
-  z-index: 10;
-  transition: background 0.15s;
-}
-.resize-handle::after {
-  content: '';
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 2px;
-  height: 32px;
-  border-radius: 1px;
-  background: #cbd5e1;
-  transition: all 0.15s;
-}
-.resize-handle:hover,
-.resize-handle:focus-visible,
-.resize-handle.dragging {
-  background: rgba(37, 99, 235, 0.08);
-  outline: none;
-}
-.resize-handle:hover::after,
-.resize-handle:focus-visible::after,
-.resize-handle.dragging::after {
-  background: #2563eb;
-  height: 48px;
-  width: 3px;
-}
-
-/* ===== Code Editor Dark Theme ===== */
 .code-editor {
-  font-family: var(--font-geist-mono), 'JetBrains Mono', 'Fira Code', monospace;
-  font-size: 13px;
-  line-height: 1.6;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.65;
   tab-size: 4;
 }
 .code-editor:focus {
   outline: none;
 }
 
-/* ===== Markdown Body ===== */
-.markdown-body p:empty {
-  display: none;
+/* Subtle resize handle */
+.resize-handle {
+  position: relative;
+  width: 5px;
+  cursor: col-resize;
+  background: transparent;
+  flex-shrink: 0;
+  z-index: 10;
 }
-.markdown-body ul, .markdown-body ol {
-  margin: 0;
+.resize-handle::after {
+  content: "";
+  position: absolute;
+  inset: 0 2px;
+  background: transparent;
+  transition: background-color 0.15s ease;
 }
-.markdown-body pre:has(code) {
-  margin: 0;
-}
-.markdown-body :first-child {
-  margin-top: 0;
-}
-.markdown-body :last-child {
-  margin-bottom: 0;
+.resize-handle:hover::after,
+.resize-handle.dragging::after {
+  background: #d4d4d8;
 }

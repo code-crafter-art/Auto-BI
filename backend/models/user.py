@@ -16,7 +16,8 @@ class User(Base):
     bio = Column(Text, nullable=True)
     role = Column(String(20), default="user")  # "admin" | "user"
     hashed_password = Column(String(255), nullable=False)
-    plain_password = Column(String(100), nullable=True)  # 开发环境明文密码，方便管理查看
+    # 兼容已有 SQLite 表结构，但应用层不再写入或返回明文密码
+    plain_password = Column(String(100), nullable=True)
     is_active = Column(Boolean, default=True)
     last_login = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

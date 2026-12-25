@@ -1,9 +1,25 @@
 "use client";
 
-import React, { useState, useRef, useEffect } from "react";
-import { X, User, Camera, Loader2, Check, AlertCircle, Calendar, ShieldCheck, Activity, BarChart3, Database, LogOut, Mail, AtSign, Phone, MessageSquare, Clock } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  AlertCircle,
+  AtSign,
+  Calendar,
+  Camera,
+  Check,
+  Clock,
+  Loader2,
+  LogOut,
+  Mail,
+  MessageSquare,
+  Phone,
+  ShieldCheck,
+  User,
+  X,
+} from "lucide-react";
 import { useAuth } from "@/lib/contexts/AuthContext";
-import { updateProfile, changePassword, uploadAvatar, omniCleanupData } from "@/lib/api/client";
+import { changePassword, omniCleanupData, updateProfile, uploadAvatar } from "@/lib/api/client";
 import { normalizeApiError } from "@/lib/api/normalize";
 import { getApiBaseUrl } from "@/lib/config";
 
@@ -25,19 +41,25 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   const [phone, setPhone] = useState(user?.phone || "");
   const [bio, setBio] = useState(user?.bio || "");
 
-  // Password state
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
 
-  // UI state
   const [saving, setSaving] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
 
   useEffect(() => {
     if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCloseRef.current();
+    };
+    window.addEventListener("keydown", onKey);
     const timer = window.setTimeout(() => {
       setNickname(user?.nickname || "");
       setUsername(user?.username || "");
@@ -50,19 +72,22 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
       setMessage(null);
       setConfirmLogout(false);
     }, 0);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.clearTimeout(timer);
+    };
   }, [isOpen, user]);
 
   if (!isOpen || !user) return null;
 
   const showMsg = (type: "success" | "error", text: string) => {
     setMessage({ type, text });
-    setTimeout(() => setMessage(null), 3000);
+    window.setTimeout(() => setMessage(null), 3200);
   };
 
-  // ── Avatar Upload ──
   const handleAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     if (file.size > 2 * 1024 * 1024) {
       showMsg("error", "头像文件不能超过 2MB");
@@ -80,9 +105,15 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
     }
   };
 
-  // ── Profile Save ──
   const handleProfileSave = async () => {
-    if (!nickname.trim()) { showMsg("error", "昵称不能为空"); return; }
+    if (!nickname.trim()) {
+      showMsg("error", "昵称不能为空");
+      return;
+    }
+    if (username.trim().length < 2) {
+      showMsg("error", "用户名至少 2 个字符");
+      return;
+    }
     try {
       setSaving(true);
       const data = await updateProfile({
@@ -92,7 +123,13 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
         phone: phone.trim() || null,
         bio: bio.trim() || null,
       });
-      updateUser({ nickname: data.nickname, username: data.username, email: data.email, phone: data.phone, bio: data.bio });
+      updateUser({
+        nickname: data.nickname,
+        username: data.username,
+        email: data.email,
+        phone: data.phone,
+        bio: data.bio,
+      });
       showMsg("success", "个人资料已更新");
     } catch (err: unknown) {
       showMsg("error", normalizeApiError(err as ApiError));
@@ -101,11 +138,19 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
     }
   };
 
-  // ── Password Change ──
   const handlePasswordChange = async () => {
-    if (!currentPassword) { showMsg("error", "请输入当前密码"); return; }
-    if (newPassword.length === 0) { showMsg("error", "新密码不能为空"); return; }
-    if (newPassword !== confirmPassword) { showMsg("error", "两次输入的密码不一致"); return; }
+    if (!currentPassword) {
+      showMsg("error", "请输入当前密码");
+      return;
+    }
+    if (newPassword.length < 6) {
+      showMsg("error", "新密码至少 6 个字符");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showMsg("error", "两次输入的密码不一致");
+      return;
+    }
     try {
       setSaving(true);
       await changePassword(currentPassword, newPassword);
@@ -121,379 +166,328 @@ export default function ProfileModal({ isOpen, onClose }: ProfileModalProps) {
   };
 
   const handleLogout = async () => {
-    try { await omniCleanupData(); } catch {}
+    try {
+      await omniCleanupData();
+    } catch {
+      // ignore cleanup failure on sign-out
+    }
     logout();
     onClose();
   };
 
-  const avatarSrc = user.avatar_url
-    ? `${getApiBaseUrl()}${user.avatar_url}`
-    : null;
-
-  // Format registration date
+  const avatarSrc = user.avatar_url ? `${getApiBaseUrl()}${user.avatar_url}` : null;
   const regDate = user.created_at
     ? new Date(user.created_at).toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" })
     : "—";
   const lastLogin = (user as LoginMetadata).last_login;
 
-  const renderTabButton = (tab: Tab, label: string, icon: React.ReactNode) => (
-    <button
-      key={tab}
-      onClick={() => { setActiveTab(tab); setMessage(null); }}
-      className={`flex items-center gap-1.5 pb-3 pt-3 text-sm font-medium border-b-2 transition-all ${
-        activeTab === tab
-          ? "border-[#7c3aed] text-[#7c3aed]"
-          : "border-transparent text-slate-500 hover:text-slate-700"
-      }`}
-    >
-      {icon}
-      {label}
-    </button>
-  );
+  const inputCls =
+    "w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-[13px] text-zinc-900 placeholder:text-zinc-400 transition-colors focus:border-blue-500/50 focus:outline-none focus:ring-2 focus:ring-blue-500/10";
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg overflow-hidden animate-fade-in-up" onClick={(e) => e.stopPropagation()}>
-        {/* Header */}
-        <div className="flex items-center justify-between px-6 py-5 border-b border-slate-100">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#7c3aed] to-[#a855f7] flex items-center justify-center">
-              <User size={16} className="text-white" />
+    <div
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/35 p-4 backdrop-blur-sm"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="bezel-outer w-full max-w-[492px] animate-fade-in-up rounded-[20px] p-1.5"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="bezel-inner overflow-hidden rounded-[15px] bg-white">
+          {/* Header */}
+          <div className="flex items-center justify-between border-b border-zinc-100 bg-[#fafbfc] px-6 py-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-zinc-950 via-zinc-900 to-blue-950 text-white shadow-sm">
+                <User size={15} />
+              </div>
+              <div>
+                <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950">个人中心</h2>
+                <p className="text-[11px] text-zinc-400">管理账号信息与登录安全</p>
+              </div>
             </div>
-            <div>
-              <h2 className="text-lg font-bold text-slate-800">个人中心</h2>
-              <p className="text-[11px] text-slate-400">管理您的账号和个人资料</p>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+              aria-label="关闭"
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          {/* Segmented Tabs */}
+          <div className="border-b border-zinc-100 px-6">
+            <div className="flex gap-5">
+              {(
+                [
+                  { id: "profile", label: "个人资料", Icon: User },
+                  { id: "account", label: "账号信息", Icon: Activity },
+                  { id: "password", label: "修改密码", Icon: ShieldCheck },
+                ] as const
+              ).map(({ id, label, Icon }) => {
+                const active = activeTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(id);
+                      setMessage(null);
+                    }}
+                    className={`relative flex items-center gap-1.5 py-3 text-[12.5px] font-medium transition-colors ${
+                      active ? "text-zinc-950" : "text-zinc-400 hover:text-zinc-700"
+                    }`}
+                  >
+                    <Icon size={13.5} />
+                    {label}
+                    {active && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-blue-600" />}
+                  </button>
+                );
+              })}
             </div>
           </div>
-          <button onClick={onClose} className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors">
-            <X size={20} />
-          </button>
-        </div>
 
-        {/* Tabs */}
-        <div className="flex gap-5 border-b border-slate-100 px-6">
-          {renderTabButton("profile", "个人资料", <User size={15} />)}
-          {renderTabButton("account", "账号信息", <Activity size={15} />)}
-          {renderTabButton("password", "修改密码", <ShieldCheck size={15} />)}
-        </div>
-
-        {/* Toast message */}
-        {message && (
-          <div className={`mx-6 mt-4 px-4 py-2.5 rounded-lg text-sm flex items-center gap-2 animate-fade-in-up ${
-            message.type === "success"
-              ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-              : "bg-red-50 text-red-700 border border-red-200"
-          }`}>
-            {message.type === "success" ? <Check size={16} /> : <AlertCircle size={16} />}
-            {message.text}
-          </div>
-        )}
-
-        {/* ========== TAB: 个人资料 ========== */}
-        {activeTab === "profile" && (
-          <div className="p-6 space-y-5">
-            {/* Avatar */}
-            <div className="flex flex-col items-center gap-3">
-              <button
-                type="button"
-                className="relative group cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c3aed] focus-visible:ring-offset-2"
-                onClick={() => fileInputRef.current?.click()}
-                aria-label="更换头像"
-              >
-                <span className="block w-24 h-24 rounded-full overflow-hidden ring-4 ring-slate-100 shadow-md">
-                  {avatarSrc ? (
-                    <span
-                      aria-hidden="true"
-                      className="block h-full w-full bg-cover bg-center"
-                      style={{ backgroundImage: `url(${JSON.stringify(avatarSrc)})` }}
-                    />
-                  ) : (
-                    <span className="flex h-full w-full items-center justify-center bg-[#7c3aed] text-3xl font-bold text-white">
-                      {user.username[0].toUpperCase()}
-                    </span>
-                  )}
-                </span>
-                <span className="absolute inset-0 rounded-full bg-black/40 flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
-                  <Camera size={22} className="text-white" />
-                </span>
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={handleAvatarChange}
-              />
-              <p className="text-xs text-slate-400">点击头像更换图片（支持 jpg/png/gif，最大 2MB）</p>
+          {/* Feedback banner */}
+          {message && (
+            <div
+              className={`mx-6 mt-4 flex items-center gap-2 rounded-lg border px-3.5 py-2 text-[12.5px] animate-fade-in ${
+                message.type === "success"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : "border-rose-200 bg-rose-50 text-rose-700"
+              }`}
+            >
+              {message.type === "success" ? <Check size={14} /> : <AlertCircle size={14} />}
+              {message.text}
             </div>
+          )}
 
-            {/* Form fields in cards */}
-            <div className="space-y-3">
-              <div className="bg-slate-50/60 rounded-xl p-4 space-y-3">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
-                    <AtSign size={12} className="text-slate-400" />
-                    用户名
+          {/* Profile Tab */}
+          {activeTab === "profile" && (
+            <div className="max-h-[64vh] space-y-4 overflow-y-auto p-6">
+              <div className="flex flex-col items-center gap-2">
+                <button
+                  type="button"
+                  className="group relative rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
+                  onClick={() => fileInputRef.current?.click()}
+                  aria-label="更换头像"
+                >
+                  <span className="block h-20 w-20 overflow-hidden rounded-full ring-4 ring-zinc-100 shadow-sm">
+                    {avatarSrc ? (
+                      <span
+                        aria-hidden="true"
+                        className="block h-full w-full bg-cover bg-center"
+                        style={{ backgroundImage: `url(${JSON.stringify(avatarSrc)})` }}
+                      />
+                    ) : (
+                      <span className="flex h-full w-full items-center justify-center bg-gradient-to-br from-zinc-900 to-blue-950 text-2xl font-semibold text-white">
+                        {user.username[0].toUpperCase()}
+                      </span>
+                    )}
+                  </span>
+                  <span className="absolute inset-0 flex items-center justify-center rounded-full bg-slate-950/45 opacity-0 transition-opacity group-hover:opacity-100">
+                    <Camera size={18} className="text-white" />
+                  </span>
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/gif,image/webp"
+                  className="hidden"
+                  onChange={handleAvatarChange}
+                />
+                <p className="text-[11px] text-zinc-400">支持 JPG / PNG / GIF / WebP，最大 2MB</p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-600">
+                    <AtSign size={12} className="text-zinc-400" /> 用户名
                   </label>
-                  <input
-                    type="text"
-                    value={username}
-                    onChange={e => setUsername(e.target.value)}
-                    className="w-full px-3.5 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#7c3aed]/30 focus:border-[#7c3aed]/50 transition-all text-sm bg-white"
-                    placeholder="登录用的用户名"
-                  />
+                  <input type="text" value={username} onChange={(e) => setUsername(e.target.value)} className={inputCls} />
                 </div>
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
-                    <User size={12} className="text-slate-400" />
-                    昵称
+                <div className="space-y-1">
+                  <label className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-600">
+                    <User size={12} className="text-zinc-400" /> 昵称
                   </label>
-                  <input
-                    type="text"
-                    value={nickname}
-                    onChange={e => setNickname(e.target.value)}
-                    className="w-full px-3.5 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#7c3aed]/30 focus:border-[#7c3aed]/50 transition-all text-sm bg-white"
-                    placeholder="设置您的显示昵称"
-                  />
+                  <input type="text" value={nickname} onChange={(e) => setNickname(e.target.value)} className={inputCls} placeholder="显示昵称" />
+                </div>
+                <div className="space-y-1">
+                  <label className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-600">
+                    <Mail size={12} className="text-zinc-400" /> 邮箱
+                  </label>
+                  <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} className={inputCls} placeholder="可选" />
+                </div>
+                <div className="space-y-1">
+                  <label className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-600">
+                    <Phone size={12} className="text-zinc-400" /> 手机号
+                  </label>
+                  <input type="text" value={phone} onChange={(e) => setPhone(e.target.value)} className={inputCls} placeholder="可选" />
                 </div>
               </div>
-            </div>
 
-            {/* Extended fields cards */}
-            <div className="bg-slate-50/60 rounded-xl p-4 space-y-3">
-              <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">联系方式</p>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
-                  <Mail size={12} className="text-slate-400" />
-                  邮箱
-                </label>
-                <input
-                  type="email"
-                  value={email}
-                  onChange={e => setEmail(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#7c3aed]/30 focus:border-[#7c3aed]/50 transition-all text-sm bg-white"
-                  placeholder="your@email.com"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
-                  <Phone size={12} className="text-slate-400" />
-                  手机号
-                </label>
-                <input
-                  type="text"
-                  value={phone}
-                  onChange={e => setPhone(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#7c3aed]/30 focus:border-[#7c3aed]/50 transition-all text-sm bg-white"
-                  placeholder="可选"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
-                  <MessageSquare size={12} className="text-slate-400" />
-                  个人简介
+              <div className="space-y-1">
+                <label className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-600">
+                  <MessageSquare size={12} className="text-zinc-400" /> 个人简介
                 </label>
                 <textarea
                   value={bio}
-                  onChange={e => setBio(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#7c3aed]/30 focus:border-[#7c3aed]/50 transition-all text-sm bg-white resize-none"
+                  onChange={(e) => setBio(e.target.value)}
+                  className={`${inputCls} resize-none`}
                   rows={2}
                   placeholder="介绍一下自己（可选）"
                 />
               </div>
+
+              <button
+                type="button"
+                onClick={() => void handleProfileSave()}
+                disabled={saving}
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-950 py-2.5 text-[13px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:opacity-60"
+              >
+                {saving && <Loader2 size={15} className="animate-spin" />}
+                保存修改
+              </button>
             </div>
+          )}
 
-            {/* Save */}
-            <button
-              onClick={handleProfileSave}
-              disabled={saving}
-              className="w-full bg-gradient-to-r from-[#7c3aed] to-[#6d28d9] hover:from-[#6d28d9] hover:to-[#5b21b6] text-white font-medium py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 disabled:opacity-70 shadow-sm hover:shadow-md"
-            >
-              {saving && <Loader2 size={18} className="animate-spin" />}
-              保存修改
-            </button>
-          </div>
-        )}
-
-        {/* ========== TAB: 账号信息 ========== */}
-        {activeTab === "account" && (
-          <div className="p-6 space-y-5">
-            {/* User info card */}
-            <div className="bg-gradient-to-br from-slate-50 to-white rounded-xl border border-slate-200 p-5 space-y-3.5">
-              <div className="flex items-center justify-between">
-                <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">账号详情</h4>
-                <span className="flex items-center gap-1 text-[11px] text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full font-medium">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  {user.is_active !== false ? "正常" : "已禁用"}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="bg-white rounded-lg p-3 border border-slate-100">
-                  <p className="text-[10px] text-slate-400 mb-0.5">用户 ID</p>
-                  <p className="text-sm font-semibold text-slate-700 font-mono">{user.id}</p>
+          {/* Account Tab */}
+          {activeTab === "account" && (
+            <div className="space-y-4 p-6">
+              <div className="rounded-xl border border-zinc-200/80 bg-[#fafafa] p-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">账号详情</span>
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-emerald-700">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    {user.is_active !== false ? "正常" : "已禁用"}
+                  </span>
                 </div>
-                <div className="bg-white rounded-lg p-3 border border-slate-100">
-                  <p className="text-[10px] text-slate-400 mb-0.5">用户名</p>
-                  <p className="text-sm font-semibold text-slate-700">@{user.username}</p>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {[
+                    { label: "用户 ID", value: String(user.id), mono: true },
+                    { label: "用户名", value: `@${user.username}`, mono: true },
+                    { label: "角色", value: user.role === "admin" ? "管理员" : "普通用户", mono: false },
+                    { label: "邮箱", value: user.email || "未设置", mono: false },
+                  ].map((item) => (
+                    <div key={item.label} className="rounded-lg border border-zinc-200/70 bg-white px-3 py-2">
+                      <p className="text-[10px] text-zinc-400">{item.label}</p>
+                      <p className={`mt-0.5 truncate text-[12.5px] font-medium text-zinc-900 ${item.mono ? "font-mono" : ""}`}>
+                        {item.value}
+                      </p>
+                    </div>
+                  ))}
                 </div>
-                <div className="bg-white rounded-lg p-3 border border-slate-100">
-                  <p className="text-[10px] text-slate-400 mb-0.5">角色</p>
-                  <p className="text-xs font-semibold text-slate-700 flex items-center gap-1">
-                    {user.role === 'admin' ? (
-                      <><span className="w-2 h-2 rounded-full bg-indigo-500" /> 管理员</>
-                    ) : (
-                      <><span className="w-2 h-2 rounded-full bg-slate-400" /> 普通用户</>
-                    )}
-                  </p>
-                </div>
-                <div className="bg-white rounded-lg p-3 border border-slate-100">
-                  <p className="text-[10px] text-slate-400 mb-0.5">邮箱</p>
-                  <p className="text-xs font-medium text-slate-700 truncate">{user.email || '未设置'}</p>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <div className="flex items-center gap-2.5 bg-white rounded-lg p-3 border border-slate-100">
-                  <Calendar size={14} className="text-[#7c3aed] shrink-0" />
-                  <div>
-                    <p className="text-[10px] text-slate-400">注册时间</p>
-                    <p className="text-xs font-medium text-slate-700">{regDate}</p>
-                  </div>
-                </div>
-                {lastLogin && (
-                  <div className="flex items-center gap-2.5 bg-white rounded-lg p-3 border border-slate-100">
-                    <Clock size={14} className="text-slate-400 shrink-0" />
+                <div className="mt-2.5 space-y-2">
+                  <div className="flex items-center gap-2.5 rounded-lg border border-zinc-200/70 bg-white px-3 py-2">
+                    <Calendar size={13.5} className="shrink-0 text-blue-600" />
                     <div>
-                      <p className="text-[10px] text-slate-400">最后登录</p>
-                      <p className="text-xs font-medium text-slate-700">{new Date(lastLogin).toLocaleString('zh-CN')}</p>
+                      <p className="text-[10px] text-zinc-400">注册时间</p>
+                      <p className="text-[12px] font-medium text-zinc-800">{regDate}</p>
                     </div>
                   </div>
-                )}
-                {user.phone && (
-                  <div className="flex items-center gap-2.5 bg-white rounded-lg p-3 border border-slate-100">
-                    <span className="text-sm shrink-0">📞</span>
-                    <div>
-                      <p className="text-[10px] text-slate-400">手机号</p>
-                      <p className="text-xs font-medium text-slate-700">{user.phone}</p>
+                  {lastLogin && (
+                    <div className="flex items-center gap-2.5 rounded-lg border border-zinc-200/70 bg-white px-3 py-2">
+                      <Clock size={13.5} className="shrink-0 text-zinc-400" />
+                      <div>
+                        <p className="text-[10px] text-zinc-400">最后登录</p>
+                        <p className="font-mono text-[12px] text-zinc-800">{new Date(lastLogin).toLocaleString("zh-CN")}</p>
+                      </div>
                     </div>
-                  </div>
-                )}
-              </div>
-
-              {user.bio && (
-                <div className="bg-white rounded-lg p-3 border border-slate-100">
-                  <p className="text-[10px] text-slate-400 mb-1">个人简介</p>
-                  <p className="text-xs text-slate-600 leading-relaxed">{user.bio}</p>
-                </div>
-              )}
-            </div>
-
-            {/* Usage stats card */}
-            <div className="rounded-xl border border-slate-200 p-5">
-              <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3 flex items-center gap-1.5">
-                <BarChart3 size={12} />
-                使用概览
-              </h4>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="flex items-center gap-3 bg-slate-50/80 rounded-lg p-3">
-                  <div className="w-9 h-9 rounded-lg bg-blue-50 flex items-center justify-center">
-                    <Database size={16} className="text-blue-500" />
-                  </div>
-                  <div>
-                    <p className="text-lg font-bold text-slate-700">—</p>
-                    <p className="text-[10px] text-slate-400">分析任务</p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-3 bg-slate-50/80 rounded-lg p-3">
-                  <div className="w-9 h-9 rounded-lg bg-emerald-50 flex items-center justify-center">
-                    <Activity size={16} className="text-emerald-500" />
-                  </div>
-                  <div>
-                    <p className="text-lg font-bold text-slate-700">—</p>
-                    <p className="text-[10px] text-slate-400">数据文件</p>
-                  </div>
+                  )}
+                  {user.phone && (
+                    <div className="flex items-center gap-2.5 rounded-lg border border-zinc-200/70 bg-white px-3 py-2">
+                      <Phone size={13.5} className="shrink-0 text-zinc-400" />
+                      <div>
+                        <p className="text-[10px] text-zinc-400">手机号</p>
+                        <p className="font-mono text-[12px] text-zinc-800">{user.phone}</p>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
-            </div>
 
-            {/* Logout */}
-            <div className="pt-2">
               {confirmLogout ? (
-                <div className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-xl p-3 animate-fade-in-up">
-                  <p className="text-xs text-red-700 flex-1">确定要退出登录吗？</p>
+                <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 animate-fade-in">
+                  <p className="flex-1 text-[12px] text-rose-700">退出后将清理当前临时工作区文件，确定吗？</p>
                   <button
-                    onClick={handleLogout}
-                    className="px-3 py-1.5 bg-red-600 text-white text-xs font-medium rounded-lg hover:bg-red-700 transition-colors"
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    className="rounded-lg bg-rose-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-rose-700"
                   >
-                    确认退出
+                    确认
                   </button>
                   <button
+                    type="button"
                     onClick={() => setConfirmLogout(false)}
-                    className="px-3 py-1.5 bg-white text-slate-600 text-xs font-medium rounded-lg border border-slate-200 hover:bg-slate-50 transition-colors"
+                    className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[12px] text-zinc-600 hover:bg-zinc-50"
                   >
                     取消
                   </button>
                 </div>
               ) : (
                 <button
+                  type="button"
                   onClick={() => setConfirmLogout(true)}
-                  className="w-full flex items-center justify-center gap-2 py-2.5 text-sm text-red-500 hover:text-red-700 hover:bg-red-50 rounded-xl transition-colors font-medium"
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-zinc-200 py-2.5 text-[13px] font-medium text-rose-600 transition-colors hover:border-rose-200 hover:bg-rose-50"
                 >
-                  <LogOut size={15} />
-                  退出登录
+                  <LogOut size={14} /> 退出登录
                 </button>
               )}
             </div>
-          </div>
-        )}
+          )}
 
-        {/* ========== TAB: 修改密码 ========== */}
-        {activeTab === "password" && (
-          <div className="p-6 space-y-4">
-            <div className="bg-slate-50/60 rounded-xl p-4 space-y-3.5">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-600">当前密码</label>
-                <input
-                  type="password"
-                  value={currentPassword}
-                  onChange={e => setCurrentPassword(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#7c3aed]/30 focus:border-[#7c3aed]/50 transition-all text-sm bg-white"
-                  placeholder="输入当前密码"
-                />
+          {/* Password Tab */}
+          {activeTab === "password" && (
+            <div className="space-y-4 p-6">
+              <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-[#fafafa] p-4">
+                <div className="space-y-1">
+                  <label className="text-[11.5px] font-medium text-zinc-600">当前密码</label>
+                  <input
+                    type="password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className={inputCls}
+                    placeholder="输入当前密码"
+                    autoComplete="current-password"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11.5px] font-medium text-zinc-600">新密码</label>
+                  <input
+                    type="password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className={inputCls}
+                    placeholder="至少 6 位"
+                    autoComplete="new-password"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11.5px] font-medium text-zinc-600">确认新密码</label>
+                  <input
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    className={inputCls}
+                    placeholder="再次输入新密码"
+                    autoComplete="new-password"
+                  />
+                </div>
               </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-600">新密码</label>
-                <input
-                  type="password"
-                  value={newPassword}
-                  onChange={e => setNewPassword(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#7c3aed]/30 focus:border-[#7c3aed]/50 transition-all text-sm bg-white"
-                  placeholder="输入新密码"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-600">确认新密码</label>
-                <input
-                  type="password"
-                  value={confirmPassword}
-                  onChange={e => setConfirmPassword(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#7c3aed]/30 focus:border-[#7c3aed]/50 transition-all text-sm bg-white"
-                  placeholder="再次输入新密码"
-                />
-              </div>
+
+              <button
+                type="button"
+                onClick={() => void handlePasswordChange()}
+                disabled={saving}
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-950 py-2.5 text-[13px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:opacity-60"
+              >
+                {saving && <Loader2 size={15} className="animate-spin" />}
+                修改密码
+              </button>
             </div>
-
-            <button
-              onClick={handlePasswordChange}
-              disabled={saving}
-              className="w-full bg-gradient-to-r from-[#7c3aed] to-[#6d28d9] hover:from-[#6d28d9] hover:to-[#5b21b6] text-white font-medium py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 disabled:opacity-70 shadow-sm hover:shadow-md"
-            >
-              {saving && <Loader2 size={18} className="animate-spin" />}
-              修改密码
-            </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </div>
   );

@@ -1,0 +1,419 @@
+version: 1
+dataset: olist
+engine: duckdb
+description: 巴西百货电商 Olist 公开数据集 (2016-2018)，包含客户、订单、商品、明细、支付、评价、商家、地理邮编与品类翻译共 9 张表及 2 个分析视图。
+
+value_mappings:
+  customer_state:
+    SP: 圣保罗 (São Paulo)
+    RJ: 里约热内卢 (Rio de Janeiro)
+    MG: 米纳斯吉拉斯 (Minas Gerais)
+    RS: 南里奥格兰德 (Rio Grande do Sul)
+    PR: 巴拉那 (Paraná)
+    SC: 圣卡塔琳娜 (Santa Catarina)
+    BA: 巴伊亚 (Bahia)
+    DF: 联邦区 (Distrito Federal)
+    ES: 圣埃斯皮里图 (Espírito Santo)
+    GO: 戈亚斯 (Goiás)
+    PE: 伯南布哥 (Pernambuco)
+    CE: 塞阿拉 (Ceará)
+    PA: 帕拉 (Pará)
+    MT: 马托格罗索 (Mato Grosso)
+    MA: 马拉尼昂 (Maranhão)
+    MS: 南马托格罗索 (Mato Grosso do Sul)
+    PB: 帕拉伊巴 (Paraíba)
+    PI: 皮奥伊 (Piauí)
+    RN: 北里奥格兰德 (Rio Grande do Norte)
+    AL: 阿拉戈斯 (Alagoas)
+    SE: 塞尔希培 (Sergipe)
+    TO: 托坎廷斯 (Tocantins)
+    RO: 朗多尼亚 (Rondônia)
+    AM: 亚马孙 (Amazonas)
+    AC: 阿克里 (Acre)
+    AP: 阿马帕 (Amapá)
+    RR: 罗赖马 (Roraima)
+  order_status:
+    delivered: 已送达
+    shipped: 已发货
+    canceled: "已取消 (注意拼写是单个 l: canceled)"
+    unavailable: 无货
+    invoiced: 已开票
+    processing: 处理中
+    created: 已创建
+    approved: 已批准
+  payment_type:
+    credit_card: 信用卡
+    boleto: 巴西银行票据
+    voucher: 代金券
+    debit_card: 借记卡
+    not_defined: 未定义
+  category_hints_zh_to_en:
+    美妆健康/健康美容: health_beauty
+    钟表礼品/手表: watches_gifts
+    家居床品/床上用品/桌布/浴巾: bed_bath_table
+    运动休闲: sports_leisure
+    电脑配件/电子数码/计算机: computers_accessories
+    家具装饰/家具: furniture_decor
+    家居用品/家电: housewares
+    汽车用品/汽配: auto
+    手机通讯/电话: telephony
+    玩具: toys
+    宠物用品: pet_shop
+    电子产品: electronics
+    酷玩好物: cool_stuff
+    婴儿用品: baby
+    香水: perfumery
+    花园工具: garden_tools
+    文具: stationery
+    鞋服箱包/包包配饰: luggage_accessories
+    小家电: small_appliances
+    音频/音响: audio
+    食品饮料: food_drink
+
+tables:
+  olist_customers:
+    description: 客户维度表（每次下单生成一条 customer_id；跨订单真实客户用 customer_unique_id 去重）
+    keywords: [客户, 用户, 复购, 州, 城市, 地区, 区域, 地域, SP, RJ, MG, 圣保罗, 里约, customer]
+    columns:
+      customer_id: 订单级客户系统 ID (PK)
+      customer_unique_id: 跨订单真实客户唯一 ID（统计复购/LTV 必用）
+      customer_zip_code_prefix: 邮编前缀（5 位）
+      customer_city: 客户城市（葡萄牙语小写）
+      customer_state: 客户所在州（两位大写缩写，如 SP/RJ/MG）
+
+  olist_orders:
+    description: 订单主表（含状态与全链路物流时间戳）
+    keywords: [订单, 下单, 销售, 趋势, 月度, 季度, 时间, 物流, 送达, 准时, 延迟, 配送, 取消, 状态, delivered, canceled]
+    columns:
+      order_id: 订单唯一 ID (PK)
+      customer_id: FK → olist_customers.customer_id
+      order_status: 订单状态（delivered/shipped/canceled/unavailable/invoiced/processing/created/approved）
+      order_purchase_timestamp: 下单时间 (TIMESTAMP)
+      order_approved_at: 支付批准时间 (TIMESTAMP)
+      order_delivered_carrier_date: 交付承运商/发货时间 (TIMESTAMP)
+      order_delivered_customer_date: 实际送达客户时间 (TIMESTAMP，未送达为 NULL)
+      order_estimated_delivery_date: 预估送达时间 (TIMESTAMP)
+
+  olist_order_items:
+    description: 订单明细表（商品成交价格、运费、商家与发货期限；注意一个订单可有多件商品）
+    keywords: [营收, 销售额, 金额, GMV, 收入, 客单价, AOV, 价格, 运费, 销量, 件数, 明细, price, freight, LTV]
+    columns:
+      order_id: FK → olist_orders.order_id
+      order_item_id: 订单内明细序号（1,2,3...，联合主键）
+      product_id: FK → olist_products.product_id
+      seller_id: FK → olist_sellers.seller_id
+      shipping_limit_date: 商家发货截止时间 (TIMESTAMP)
+      price: 商品成交单价（不含运费）
+      freight_value: 运费
+
+  olist_products:
+    description: 商品原始维度表（分类名为葡萄牙语，推荐优先关联 v_products_enriched 获取英文名）
+    keywords: [商品, 产品, 品类, 分类, 类目, 重量, 尺寸, product, category]
+    columns:
+      product_id: 商品唯一 ID (PK)
+      product_category_name: 葡萄牙语商品分类名
+      product_name_lenght: 商品名长度（原始数据拼写保留 lenght）
+      product_description_lenght: 商品描述长度
+      product_photos_qty: 商品图片数量
+      product_weight_g: 重量(g)
+      product_length_cm: 长度(cm)
+      product_height_cm: 高度(cm)
+      product_width_cm: 宽度(cm)
+
+  product_category_name_translation:
+    description: 商品分类葡语 → 英语对照表
+    keywords: [分类, 品类, 类目, 翻译, 英文, category, translation]
+    columns:
+      product_category_name: 葡萄牙语分类名 (PK)
+      product_category_name_english: 英语分类名
+
+  v_products_enriched:
+    description: 推荐使用的商品分析视图（已关联葡英翻译，category_en 字段可直接用于品类分组与过滤，缺失时回退葡语或 unknown）
+    keywords: [商品, 产品, 品类, 分类, 类目, 热销, 排行, 营收, 电子, 美妆, 家居, 家具, 运动, 玩具, 钟表, category]
+    columns:
+      product_id: 商品唯一 ID
+      product_category_name: 葡语分类名
+      product_category_name_english: 英语分类名
+      category_en: 规范化分类名（优先英文，缺失填 unknown）
+      product_weight_g: 重量(g)
+      product_photos_qty: 图片数
+
+  olist_order_payments:
+    description: 订单支付表（一笔订单可能有多条分次支付记录）
+    keywords: [支付, 付款, 信用卡, 分期, 票据, 代金券, 借记卡, 实付, payment, boleto, credit_card, voucher, installments]
+    columns:
+      order_id: FK → olist_orders.order_id
+      payment_sequential: 支付序号
+      payment_type: 支付方式（credit_card/boleto/voucher/debit_card/not_defined）
+      payment_installments: 分期期数
+      payment_value: 支付金额
+
+  olist_order_reviews:
+    description: 订单评价表（1-5 星评分与评论内容）
+    keywords: [评价, 评分, 满意度, 好评, 差评, 评论, 星级, 口碑, review, score]
+    columns:
+      review_id: 评价 ID
+      order_id: FK → olist_orders.order_id
+      review_score: 评分（1-5 整数，5 最好，1 最差）
+      review_comment_title: 评论标题（葡语，大量 NULL）
+      review_comment_message: 评论正文（葡语，大量 NULL）
+      review_creation_date: 评价创建时间
+      review_answer_timestamp: 评价回复时间
+
+  olist_sellers:
+    description: 商家维度表（商家所在州与城市）
+    keywords: [商家, 卖家, 店铺, 供应商, 发货州, seller]
+    columns:
+      seller_id: 商家唯一 ID (PK)
+      seller_zip_code_prefix: 商家邮编前缀
+      seller_city: 商家城市
+      seller_state: 商家所在州（两位大写缩写）
+
+  olist_geolocation:
+    description: 巴西邮编经纬度参考表（注意同一邮编有多行，关联前需按 geolocation_zip_code_prefix 聚合 AVG(lat/lng)）
+    keywords: [经纬度, 地理, 坐标, 地图, 邮编, 距离, geolocation, lat, lng]
+    columns:
+      geolocation_zip_code_prefix: 邮编前缀
+      geolocation_lat: 纬度
+      geolocation_lng: 经度
+      geolocation_city: 城市
+      geolocation_state: 州
+
+joins:
+  - "olist_orders o JOIN olist_customers c ON o.customer_id = c.customer_id"
+  - "olist_orders o JOIN olist_order_items oi ON o.order_id = oi.order_id"
+  - "olist_order_items oi JOIN v_products_enriched p ON oi.product_id = p.product_id"
+  - "olist_order_items oi JOIN olist_sellers s ON oi.seller_id = s.seller_id"
+  - "olist_orders o JOIN olist_order_payments pay ON o.order_id = pay.order_id"
+  - "olist_orders o JOIN olist_order_reviews r ON o.order_id = r.order_id"
+
+metrics:
+  - id: on_time_delivery_rate
+    name: 准时送达率
+    description: 仅统计 order_status = 'delivered' 且实际送达时间非空的订单中，order_delivered_customer_date <= order_estimated_delivery_date 的订单占比（%）。
+    sql_logic: |
+      SELECT ROUND(COUNT(CASE WHEN order_delivered_customer_date <= order_estimated_delivery_date THEN 1 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS on_time_delivery_rate
+      FROM olist_orders
+      WHERE order_status = 'delivered' AND order_delivered_customer_date IS NOT NULL
+    related_tables: [olist_orders]
+    tags: [物流, 准时, 送达率, 配送, 履约, 时效]
+
+  - id: avg_delivery_days
+    name: 平均配送天数
+    description: 已送达订单从下单到客户签收的平均天数（DuckDB 使用 DATE_DIFF('day', ...) 或 EPOCH 差值除以 86400）。
+    sql_logic: |
+      SELECT ROUND(AVG(EXTRACT(EPOCH FROM (order_delivered_customer_date - order_purchase_timestamp)) / 86400.0), 2) AS avg_delivery_days
+      FROM olist_orders
+      WHERE order_status = 'delivered' AND order_delivered_customer_date IS NOT NULL
+    related_tables: [olist_orders]
+    tags: [物流, 配送时长, 送达天数, 时效]
+
+  - id: late_delivery_rate
+    name: 延迟订单占比
+    description: 已送达订单中实际送达晚于预估送达日期的订单占比（%）。
+    sql_logic: |
+      SELECT ROUND(COUNT(CASE WHEN order_delivered_customer_date > order_estimated_delivery_date THEN 1 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS late_delivery_rate
+      FROM olist_orders
+      WHERE order_status = 'delivered' AND order_delivered_customer_date IS NOT NULL
+    related_tables: [olist_orders]
+    tags: [延迟, 逾期, 物流, 配送]
+
+  - id: average_order_value
+    name: 平均客单价 (AOV)
+    description: 已送达订单的平均总成交金额（商品价格 price + 运费 freight_value）。
+    sql_logic: |
+      SELECT ROUND(SUM(oi.price + oi.freight_value) / NULLIF(COUNT(DISTINCT o.order_id), 0), 2) AS average_order_value
+      FROM olist_orders o
+      JOIN olist_order_items oi ON o.order_id = oi.order_id
+      WHERE o.order_status = 'delivered'
+    related_tables: [olist_orders, olist_order_items]
+    tags: [客单价, AOV, 人均消费, 平均消费, 单价]
+
+  - id: repeat_customer_rate
+    name: 复购老客户占比
+    description: 使用 customer_unique_id 去重，下单 2 次及以上的客户占全部下单客户的比例（%）。
+    sql_logic: |
+      WITH customer_orders AS (
+        SELECT c.customer_unique_id, COUNT(DISTINCT o.order_id) AS order_count
+        FROM olist_customers c
+        JOIN olist_orders o ON c.customer_id = o.customer_id
+        GROUP BY c.customer_unique_id
+      )
+      SELECT ROUND(SUM(CASE WHEN order_count > 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS repeat_customer_rate
+      FROM customer_orders
+    related_tables: [olist_customers, olist_orders]
+    tags: [复购, 老客户, 留存, 回购率]
+
+  - id: customer_ltv_top
+    name: 客户生命周期价值 (LTV) 排名
+    description: 按真实客户 ID (customer_unique_id) 汇总已送达订单总消费金额（price + freight_value）排名。
+    sql_logic: |
+      SELECT c.customer_unique_id, ANY_VALUE(c.customer_state) AS customer_state,
+             COUNT(DISTINCT o.order_id) AS order_count,
+             ROUND(SUM(oi.price + oi.freight_value), 2) AS total_spent
+      FROM olist_customers c
+      JOIN olist_orders o ON c.customer_id = o.customer_id
+      JOIN olist_order_items oi ON o.order_id = oi.order_id
+      WHERE o.order_status = 'delivered'
+      GROUP BY c.customer_unique_id
+      ORDER BY total_spent DESC
+      LIMIT 20
+    related_tables: [olist_customers, olist_orders, olist_order_items]
+    tags: [LTV, 高价值客户, 大客户, 消费排名]
+
+  - id: top_categories_by_revenue
+    name: 营收最高产品分类 Top 10
+    description: 使用 v_products_enriched.category_en 按品类汇总已送达订单商品营收 SUM(price)。
+    sql_logic: |
+      SELECT p.category_en, ROUND(SUM(oi.price), 2) AS total_revenue, COUNT(*) AS items_sold
+      FROM olist_order_items oi
+      JOIN olist_orders o ON oi.order_id = o.order_id
+      JOIN v_products_enriched p ON oi.product_id = p.product_id
+      WHERE o.order_status = 'delivered'
+      GROUP BY p.category_en
+      ORDER BY total_revenue DESC
+      LIMIT 10
+    related_tables: [olist_order_items, olist_orders, v_products_enriched]
+    tags: [热销, 营收, 品类, 分类, 销售排名, top]
+
+  - id: monthly_gmv_trend
+    name: 月度销售额趋势 (GMV)
+    description: 按下单月份 (STRFTIME(order_purchase_timestamp, '%Y-%m')) 汇总已送达订单销售额与订单量。
+    sql_logic: |
+      SELECT STRFTIME(o.order_purchase_timestamp, '%Y-%m') AS year_month,
+             COUNT(DISTINCT o.order_id) AS order_count,
+             ROUND(SUM(oi.price), 2) AS revenue
+      FROM olist_orders o
+      JOIN olist_order_items oi ON o.order_id = oi.order_id
+      WHERE o.order_status = 'delivered'
+      GROUP BY year_month
+      ORDER BY year_month
+    related_tables: [olist_orders, olist_order_items]
+    tags: [月度, 趋势, 销售额, GMV, 增长, 走势]
+
+  - id: order_cancel_rate
+    name: 订单取消率
+    description: 订单状态为 canceled（注意单 l）占全部订单的比例（%），可按月观察。
+    sql_logic: |
+      SELECT STRFTIME(order_purchase_timestamp, '%Y-%m') AS year_month,
+             COUNT(*) AS total_orders,
+             SUM(CASE WHEN order_status = 'canceled' THEN 1 ELSE 0 END) AS canceled_orders,
+             ROUND(SUM(CASE WHEN order_status = 'canceled' THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS cancel_rate
+      FROM olist_orders
+      GROUP BY year_month
+      ORDER BY year_month
+    related_tables: [olist_orders]
+    tags: [取消, 退款, 取消率, canceled]
+
+  - id: state_orders_distribution
+    name: 各州订单量与客户分布
+    description: 按 customer_state 统计订单量与客户数。州名均为两位大写缩写（SP=圣保罗, RJ=里约, MG=米纳斯吉拉斯）。
+    sql_logic: |
+      SELECT c.customer_state, COUNT(DISTINCT o.order_id) AS total_orders,
+             COUNT(DISTINCT c.customer_unique_id) AS unique_customers
+      FROM olist_customers c
+      JOIN olist_orders o ON c.customer_id = o.customer_id
+      GROUP BY c.customer_state
+      ORDER BY total_orders DESC
+    related_tables: [olist_customers, olist_orders]
+    tags: [州, 地区, 地域, 区域, 圣保罗, 里约, SP, RJ]
+
+  - id: payment_type_breakdown
+    name: 支付方式分布与分期偏好
+    description: 按 payment_type 统计支付笔数、总金额与平均分期期数。
+    sql_logic: |
+      SELECT payment_type, COUNT(*) AS payment_count,
+             ROUND(SUM(payment_value), 2) AS total_value,
+             ROUND(AVG(payment_installments), 2) AS avg_installments
+      FROM olist_order_payments
+      GROUP BY payment_type
+      ORDER BY total_value DESC
+    related_tables: [olist_order_payments]
+    tags: [支付, 付款, 信用卡, 分期, 票据, boleto]
+
+  - id: review_score_summary
+    name: 评价评分分布与差评率
+    description: 按 review_score (1-5 星) 统计评价数量及占比；1-2 星视为差评。
+    sql_logic: |
+      SELECT review_score, COUNT(*) AS review_count,
+             ROUND(COUNT(*) * 100.0 / NULLIF(SUM(COUNT(*)) OVER (), 0), 2) AS pct
+      FROM olist_order_reviews
+      GROUP BY review_score
+      ORDER BY review_score
+    related_tables: [olist_order_reviews]
+    tags: [评价, 评分, 满意度, 好评, 差评, 星级, review]
+
+  - id: seller_performance_top
+    name: 商家销量与履约准时率排名
+    description: 按 seller_id 统计已送达订单量、营收及准时送达率。
+    sql_logic: |
+      SELECT s.seller_id, s.seller_state,
+             COUNT(DISTINCT oi.order_id) AS order_count,
+             ROUND(SUM(oi.price), 2) AS revenue,
+             ROUND(AVG(CASE WHEN o.order_delivered_customer_date <= o.order_estimated_delivery_date THEN 1.0 ELSE 0.0 END) * 100, 2) AS on_time_rate
+      FROM olist_sellers s
+      JOIN olist_order_items oi ON s.seller_id = oi.seller_id
+      JOIN olist_orders o ON oi.order_id = o.order_id
+      WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL
+      GROUP BY s.seller_id, s.seller_state
+      HAVING order_count >= 50
+      ORDER BY revenue DESC
+      LIMIT 15
+    related_tables: [olist_sellers, olist_order_items, olist_orders]
+    tags: [商家, 卖家, 店铺, 履约, 排行]
+
+  - id: freight_ratio_by_category
+    name: 品类运费占比分析
+    description: 计算各商品品类运费占总成交额 (price + freight_value) 的比例（%）。
+    sql_logic: |
+      SELECT p.category_en,
+             COUNT(*) AS items_count,
+             ROUND(SUM(oi.freight_value) * 100.0 / NULLIF(SUM(oi.price + oi.freight_value), 0), 2) AS freight_ratio_pct
+      FROM olist_order_items oi
+      JOIN v_products_enriched p ON oi.product_id = p.product_id
+      GROUP BY p.category_en
+      HAVING items_count >= 50
+      ORDER BY freight_ratio_pct DESC
+      LIMIT 15
+    related_tables: [olist_order_items, v_products_enriched]
+    tags: [运费, 物流成本, 运费占比, 品类]
+
+  - id: delivery_vs_review_correlation
+    name: 配送延迟与评价评分关联
+    description: 对比准时送达与延迟送达订单的平均评分和差评率。
+    sql_logic: |
+      SELECT CASE WHEN o.order_delivered_customer_date <= o.order_estimated_delivery_date THEN '准时送达' ELSE '延迟送达' END AS delivery_status,
+             COUNT(*) AS review_count,
+             ROUND(AVG(r.review_score), 2) AS avg_score,
+             ROUND(SUM(CASE WHEN r.review_score <= 2 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS bad_review_pct
+      FROM olist_orders o
+      JOIN olist_order_reviews r ON o.order_id = r.order_id
+      WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL
+      GROUP BY delivery_status
+    related_tables: [olist_orders, olist_order_reviews]
+    tags: [延迟, 评分, 差评, 关联, 原因, 归因]
+
+playbooks:
+  - id: data_quality_check
+    name: 数据质量体检
+    description: 适用于新上传数据集。检查行列规模、字段类型、缺失率、重复行、数值分布和异常值。
+    logic: 输出 df.shape、dtypes、缺失率、重复行、数值 describe()、分类 Top 频数，并标注风险字段。
+    tags: [质量, 缺失, 重复, 体检, 异常]
+
+  - id: rfm_segmentation
+    name: RFM 用户分群
+    description: 按客户最近消费(R)、频次(F)、金额(M)分层，识别高价值/沉睡/新客户。
+    logic: 按客户 ID 聚合 recency/frequency/monetary，使用分位数打分并汇总各群规模与贡献。
+    tags: [分群, RFM, 用户分层, 留存, 流失]
+
+  - id: anomaly_detection
+    name: 异常值识别与归因
+    description: 识别销售额、运费、时长等指标的异常峰值/低谷及离群记录。
+    logic: 使用 IQR 或 Z-score 标记异常点，并结合时间/地区/品类下钻解释异常成因。
+    tags: [异常, 离群, 波动, 下跌, 激增, 归因]
+
+  - id: trend_forecasting
+    name: 趋势分解与预测
+    description: 针对时间序列做移动平均、环比/同比及简单趋势外推。
+    logic: 按日/周/月聚合，计算环比/同比，在沙箱 Python 中用 statsmodels/numpy 做趋势拟合与预测。
+    tags: [预测, 趋势, 环比, 同比, 季节性]

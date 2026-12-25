@@ -2,7 +2,7 @@ import axios from "axios";
 
 import { getApiBaseUrl, getOmniUploadApiBaseUrlCandidates } from "@/lib/config";
 import { normalizeAnalyzeResponse } from "./normalize";
-import type { AnalyzeRequest, AnalyzeResponse, ChatSessionDetail, ChatSessionSummary, HealthResponse, LLMSettingsResponse, StreamEvent } from "./types";
+import type { AnalyzeRequest, AnalyzeResponse, ChatSessionDetail, ChatSessionSummary, HealthResponse, LLMSettingsResponse, LLMSettingsUpdatePayload, LLMTestResponse, StreamEvent } from "./types";
 
 export const apiClient = axios.create({
   baseURL: getApiBaseUrl(),
@@ -141,17 +141,28 @@ export async function getLLMSettings() {
   return response.data;
 }
 
-/** 切换 LLM 提供商 */
+/** 保存并切换 LLM 提供商 / API Key（仅管理员） */
+export async function updateLLMSettings(payload: LLMSettingsUpdatePayload) {
+  const response = await apiClient.post("/api/settings/llm", payload);
+  return response.data;
+}
+
+/** 测试 LLM 连通性（仅管理员） */
+export async function testLLMSettings(payload: LLMSettingsUpdatePayload) {
+  const response = await apiClient.post<LLMTestResponse>("/api/settings/llm/test", payload);
+  return response.data;
+}
+
+/** 兼容旧调用 */
 export async function updateLLMProvider(provider: string, customConfig?: {
   api_key: string;
   base_url: string;
   model_name: string;
 }) {
-  const response = await apiClient.post("/api/settings/llm", {
+  return updateLLMSettings({
     provider,
     ...(customConfig || {}),
   });
-  return response.data;
 }
 
 // ──────────── Chat History API ────────────
@@ -322,4 +333,26 @@ export async function omniCleanupData() {
 export function omniGeneratedFileUrl(filename: string) {
   const base = getApiBaseUrl() || "";
   return `${base}/api/omni/generated/${encodeURIComponent(filename)}`;
+}
+
+// ──────────── Auto-BI v3 APIs (Semantic / Golden SQL / Observability) ────────────
+
+export async function saveGoldenSQL(payload: { question: string; sql: string; dataset?: string; notes?: string }) {
+  const response = await apiClient.post("/api/feedback/golden-sql", payload);
+  return response.data;
+}
+
+export async function getSemanticOverview() {
+  const response = await apiClient.get("/api/semantic/overview");
+  return response.data;
+}
+
+export async function getMetricsSummary() {
+  const response = await apiClient.get("/api/metrics/summary");
+  return response.data;
+}
+
+export async function getMetricsTraces(limit = 30) {
+  const response = await apiClient.get("/api/metrics/traces", { params: { limit } });
+  return response.data;
 }

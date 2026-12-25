@@ -1,5 +1,5 @@
 """
-OCR Service using DeepSeek-OCR via SiliconFlow API.
+OCR Service using PaddleOCR-VL-1.5 via SiliconFlow API.
 Provides PDF OCR and table extraction capabilities.
 """
 import base64
@@ -54,7 +54,7 @@ class OCRService:
         return base64.b64encode(image_bytes).decode("utf-8")
 
     def _call_ocr_api(self, base64_image: str, prompt: Optional[str] = None) -> Dict[str, Any]:
-        """调用 DeepSeek-OCR API"""
+        """调用 PaddleOCR-VL-1.5 API"""
         if not self._available:
             raise RuntimeError("OCR 服务不可用: 未配置 API Key")
 
@@ -132,7 +132,7 @@ class OCRService:
                 "pages_read": int,
                 "pages": [{"page_num": int, "text": str, "tables": list}],
                 "truncated": bool,
-                "engine": "DeepSeek-OCR",
+                "engine": "PaddleOCR-VL-1.5",
             }
         """
         try:
@@ -189,7 +189,7 @@ class OCRService:
                 "pages_read": pages_to_read,
                 "pages": pages_result,
                 "truncated": truncated,
-                "engine": "DeepSeek-OCR",
+                "engine": "PaddleOCR-VL-1.5",
             }
         finally:
             doc.close()
@@ -305,7 +305,7 @@ class OCRService:
                 "table_count": len(ocr_tables),
                 "page_count": ocr_result["page_count"],
                 "pages_read": ocr_result["pages_read"],
-                "engine": "DeepSeek-OCR",
+                "engine": "PaddleOCR-VL-1.5",
                 "used_ocr": True,
                 "full_text": ocr_result["text"],
             }

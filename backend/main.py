@@ -1,10 +1,14 @@
 """
-Auto-BI 智能业务数据分析工作站 - FastAPI 后端 v0.2.0
-纯异步架构，支持多智能体编排与 LangGraph 工作流
+Auto-BI v3 智能业务数据分析工作站 — FastAPI 后端
+统一 LangGraph 1.0+ 运行时 · DuckDB · SQLGlot AST 护栏 · Hybrid RAG · FastMCP · 可观测性
 """
+from __future__ import annotations
+
 import json
 import logging
-import asyncio
+import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional
@@ -16,115 +20,190 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from database import init_db
+from agents.llm_setup import configure_llm, get_effective_config, get_llm_status, mask_api_key
+from config import env_path as BACKEND_ENV_PATH, settings
+from agents.runtime import close_unified_graph, get_unified_graph
+from agents.state import new_turn_reset_fields
 from auth_database import init_auth_db, migrate_users_from_business_db_if_needed
 from chat_database import get_chat_db, init_chat_db
-from agents.graph import app_graph
-from agents.llm_setup import configure_llm, get_effective_config
+from database import init_db
 from models.user import User
-from routers.auth import get_user_from_token
+from routers import auth, chat_history, omni_data, pet
+from routers.auth import get_user_from_token, require_admin
 from services.chat_history_service import (
     append_assistant_message,
-    append_assistant_message_by_session_id,
     append_user_message,
     get_or_create_session,
     load_recent_history,
 )
-from services.data_profiler import data_profiler as profiler
-from services.code_sandbox import start_cleanup_thread
+from services.code_sandbox import _check_docker_sandbox_available, start_cleanup_thread
+from services.duckdb_engine import duckdb_engine
 from services.rag_service import rag_service
-from services.pet import pet_service
+from services.semantic_layer import semantic_layer
+from services.tracing import trace_store
 
-# ============ 日志 ============
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-# 节点 → 前端进度消息映射
-NODE_STATUS_MAP = {
-    "router_node":    "🔍 正在分析查询意图...",
-    "rag_node":       "📚 正在检索业务指标字典...",
-    "web_search_node": "🌐 正在联网搜集资料...",
-    "text2sql_node":  "✍️ AI 正在生成 SQL 查询...",
-    "validator_node": "🔎 AI 正在验证 SQL 正确性...",
-    "executor_node":  "⚡ 正在数据库执行查询...",
-    "analyst_node":   "📊 正在生成可视化图表与洞察...",
-    "schema_node":    "📋 正在获取数据库结构...",
-}
 
-# ============ 数据模型 ============
 class HistoryItem(BaseModel):
-    role: str = Field(..., description="user 或 assistant")
-    query: str = Field(default="", description="用户问题")
+    role: str
+    query: str = ""
     sql_query: Optional[str] = None
     insights: Optional[str] = None
 
+
 class AnalysisRequest(BaseModel):
-    query: str = Field(..., description="自然语言分析需求")
-    context: str = Field(default="", description="可选的上下文信息")
-    history: list[HistoryItem] = Field(default_factory=list, description="多轮对话历史")
-    chart_preferences: str = Field(default="auto", description="图表偏好: bar/line/pie/auto")
-    session_id: Optional[str] = Field(default=None, description="聊天会话 ID；为空时自动创建新会话")
-
-
-class ChartConfig(BaseModel):
-    type: str = Field(..., description="图表类型")
-    title: str = Field(..., description="图表标题")
-    xAxis: dict = Field(default_factory=dict)
-    yAxis: dict = Field(default_factory=dict)
-    series: list = Field(default_factory=list)
-    tooltip: dict = Field(default_factory=dict)
-    legend: dict = Field(default_factory=dict)
-
-
-class AnalysisResponse(BaseModel):
-    success: bool
-    message: str
-    data: dict = Field(default_factory=dict)
-    charts: list[ChartConfig] = Field(default_factory=list)
-    insights: str = ""
+    query: str
+    context: str = ""
+    history: list[HistoryItem] = Field(default_factory=list)
+    chart_preferences: str = "auto"
     session_id: Optional[str] = None
-    timestamp: str = Field(default_factory=lambda: datetime.now().isoformat())
-    react_trace: Optional[list] = None
+    workspace_mode: str = "warehouse"
+    allow_web_search: bool = False
 
 
-class HealthStatus(BaseModel):
-    status: str
-    timestamp: str
-    version: str
+class GoldenSQLRequest(BaseModel):
+    question: str
+    sql: str
+    dataset: str = "olist"
+    notes: str = ""
 
 
-# ============ FastAPI 应用 ============
+class LLMSettingsRequest(BaseModel):
+    provider: str
+    api_key: str = ""
+    base_url: str = ""
+    model_name: str = ""
+    temperature: Optional[float] = None
+    embedding_api_key: str = ""
+    embedding_base_url: str = ""
+    embedding_model: str = ""
+    persist_to_env: bool = True
+
+
+AVAILABLE_PROVIDERS = {
+    "siliconflow": {
+        "name": "SiliconFlow (硅基流动)",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "default_model": "Pro/MiniMaxAI/MiniMax-M2.5",
+        "models": ["Pro/MiniMaxAI/MiniMax-M2.5", "deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-72B-Instruct"],
+    },
+    "deepseek": {
+        "name": "DeepSeek 官方",
+        "base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-chat",
+        "models": ["deepseek-chat", "deepseek-reasoner"],
+    },
+    "zhipu": {
+        "name": "Zhipu AI (智谱)",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "default_model": "glm-4-flash",
+        "models": ["glm-4-flash", "glm-4-plus", "glm-4-air"],
+    },
+    "qwen": {
+        "name": "Qwen (阿里百炼)",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "default_model": "qwen-plus",
+        "models": ["qwen-plus", "qwen-max", "qwen-turbo"],
+    },
+    "moonshot": {
+        "name": "Moonshot (Kimi)",
+        "base_url": "https://api.moonshot.cn/v1",
+        "default_model": "moonshot-v1-8k",
+        "models": ["moonshot-v1-8k", "moonshot-v1-32k"],
+    },
+    "openai": {
+        "name": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4o-mini",
+        "models": ["gpt-4o-mini", "gpt-4o", "o3-mini"],
+    },
+    "openrouter": {
+        "name": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "default_model": "openai/gpt-4o-mini",
+        "models": ["openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet", "deepseek/deepseek-chat"],
+    },
+}
+
+
+def _persist_env_updates(updates: dict[str, str]) -> bool:
+    """原子更新 backend/.env 中的指定键，保留其它注释与配置项"""
+    if not updates:
+        return False
+    lines: list[str] = []
+    if os.path.exists(BACKEND_ENV_PATH):
+        with open(BACKEND_ENV_PATH, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        replaced = False
+        if stripped and not stripped.startswith("#") and "=" in line:
+            key = line.split("=", 1)[0].strip()
+            if key in remaining:
+                val = remaining.pop(key).replace("\r", "").replace("\n", "")
+                new_lines.append(f"{key}={val}")
+                replaced = True
+        if not replaced:
+            new_lines.append(line)
+    for key, val in remaining.items():
+        clean_val = val.replace("\r", "").replace("\n", "")
+        new_lines.append(f"{key}={clean_val}")
+
+    tmp_path = f"{BACKEND_ENV_PATH}.{uuid.uuid4().hex[:6]}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(new_lines) + "\n")
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_path, BACKEND_ENV_PATH)
+    return True
+
+
+def _validate_base_url(url: str) -> str:
+    clean = (url or "").strip().rstrip("/")
+    if not clean:
+        raise HTTPException(status_code=400, detail="Base URL 不能为空")
+    if not (clean.startswith("https://") or clean.startswith("http://")):
+        raise HTTPException(status_code=400, detail="Base URL 必须以 https:// 或 http:// 开头")
+    low = clean.lower()
+    if "169.254.169.254" in low or "metadata.google" in low:
+        raise HTTPException(status_code=400, detail="禁止访问云元数据地址")
+    return clean
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """启动时：初始化数据库 + 数据画像 + 加载样本数据"""
-    logger.info("🚀 Auto-BI 后端启动中...")
+    logger.info("🚀 Auto-BI v3 后端启动中...")
     init_db()
     init_auth_db()
     migrate_users_from_business_db_if_needed()
     init_chat_db()
-    profiler.profile()
     try:
         synced = rag_service.init_knowledge_base()
-        logger.info(f"✅ RAG 知识库就绪，同步向量条目 {synced} 条")
-    except Exception as e:
-        logger.warning(f"⚠️ RAG 知识库同步失败（非致命，将使用兜底上下文）: {e}")
-
-    # 启动后台清理（每2分钟检查过期用户目录，30分钟无活动即清理）
+        logger.info(f"✅ Hybrid RAG 知识库就绪: {synced} 条")
+    except Exception as exc:
+        logger.warning(f"⚠️ RAG 初始化失败（将仅用本地 BM25）: {exc}")
+    await get_unified_graph()
     start_cleanup_thread(interval=120.0)
-    logger.info("✅ 数据画像就绪")
+    logger.info(
+        f"✅ 就绪 | 数仓引擎={duckdb_engine.engine_name} | "
+        f"Docker沙箱={_check_docker_sandbox_available()} | "
+        f"SemanticMetrics={len(semantic_layer.metrics)}"
+    )
     yield
-    logger.info("🛑 Auto-BI 后端关闭中...")
+    await close_unified_graph()
+    logger.info("🛑 Auto-BI v3 已关闭")
 
-
-from routers import auth
-from routers import chat_history
-from routers import omni_data
-from routers import pet
 
 app = FastAPI(
-    title="Auto-BI 智能业务数据分析工作站",
-    description="基于大语言模型和多智能体编排的数据分析系统",
-    version="0.2.0",
+    title="Auto-BI v3 智能数据分析工作站",
+    description="LangGraph 1.0+ · DuckDB · SQLGlot · Hybrid RAG · FastMCP",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -133,163 +212,126 @@ app.include_router(chat_history.router)
 app.include_router(omni_data.router)
 app.include_router(pet.router)
 
-# 提供静态文件（头像等）
-import os
 static_dir = os.path.join(os.path.dirname(__file__), "static")
 os.makedirs(os.path.join(static_dir, "avatars"), exist_ok=True)
 app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
+_cors_raw = os.getenv("CORS_ORIGINS", "*").strip()
+_cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()] or ["*"]
+_cors_credentials = _cors_origins != ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-class LLMSettingsRequest(BaseModel):
-    provider: str = Field(..., description="提供商标识: siliconflow / zhipu / custom")
-    api_key: str = Field(default="", description="自定义 API Key（custom 模式下必填）")
-    base_url: str = Field(default="", description="自定义 Base URL（custom 模式下必填）")
-    model_name: str = Field(default="", description="自定义模型名（custom 模式下必填）")
-
-
-AVAILABLE_PROVIDERS = {
-    "nvidia": {
-        "name": "NVIDIA NIM (Z-ai GLM-5.1)",
-        "base_url": "https://integrate.api.nvidia.com/v1",
-        "default_model": "glm-5.1",
-    },
-    "siliconflow": {
-        "name": "SiliconFlow (硅基流动)",
-        "base_url": "https://api.siliconflow.cn/v1",
-        "default_model": "Pro/MiniMaxAI/MiniMax-M2.5",
-    },
-    "zhipu": {
-        "name": "Zhipu AI (智谱·免费)",
-        "base_url": "https://open.bigmodel.cn/api/paas/v4/",
-        "default_model": "GLM-4.7-Flash",
-    },
-}
-
-
-# ============ 辅助 ============
-def _build_graph_state(request: AnalysisRequest, history_override: Optional[list[dict]] = None) -> dict:
-    """将请求参数转为 LangGraph 初始状态"""
-    if history_override is not None:
-        history_dicts = history_override
-    else:
-        history_dicts = []
-        for h in request.history:
-            history_dicts.append({
-                "role": h.role,
-                "query": h.query,
-                "sql_query": h.sql_query,
-                "insights": h.insights,
-            })
-
-    return {
-        "query": request.query,
-        "retry_count": 0,
-        "history": history_dicts,
-        "chart_preferences": request.chart_preferences,
-        "react_trace": None,
-    }
-
-
-def _final_state_to_response(state: dict) -> dict:
-    """将 LangGraph 最终状态转为统一响应格式"""
-    if state.get("intent") == "chit_chat":
-        return {
-            "success": True,
-            "message": "未触发数据分析链路。",
-            "data": {"intent": "chit_chat"},
-            "charts": [],
-            "insights": "这是一个普通对话，没有触发数据分析。如需分析数据，请提出具体的业务问题。",
-        }
-
-    chart_dicts = state.get("charts", [])
-    charts = []
-    for c in chart_dicts:
-        charts.append(ChartConfig(
-            type=str(c.get("type", "bar")),
-            title=str(c.get("title", "")),
-            xAxis=c.get("xAxis", {}),
-            yAxis=c.get("yAxis", {}),
-            series=c.get("series", []),
-            tooltip=c.get("tooltip", {}),
-            legend=c.get("legend", {}),
-        ))
-
-    return {
-        "success": True,
-        "message": "数据分析完成!",
-        "data": {
-            "intent": state.get("intent"),
-            "sql_query": state.get("sql_query"),
-            "sql_error": state.get("sql_error"),
-        },
-        "charts": [c.dict() for c in charts],
-        "insights": state.get("insights", "暂无分析摘要"),
-        "react_trace": state.get("react_trace"),
-    }
-
-
-# ============ 路由 ============
-
-@app.get("/health", response_model=HealthStatus, tags=["系统"])
+@app.get("/health", tags=["系统"])
 async def health_check():
-    return HealthStatus(status="healthy", timestamp=datetime.now().isoformat(), version="0.2.0")
+    return {
+        "status": "healthy",
+        "version": "0.3.0",
+        "engine": duckdb_engine.engine_name,
+        "duckdb_ready": duckdb_engine.is_ready,
+        "sandbox_mode": "docker" if _check_docker_sandbox_available() else "subprocess_hardened",
+        "semantic_metrics": len(semantic_layer.metrics),
+        "llm": get_llm_status(),
+        "timestamp": datetime.now().isoformat(),
+    }
 
 
-@app.post("/api/analyze", response_model=AnalysisResponse, tags=["分析"])
+@app.get("/api/semantic/overview", tags=["语义层"])
+async def get_semantic_overview():
+    overview = semantic_layer.get_full_overview()
+    profile = duckdb_engine.get_warehouse_profile()
+    row_map = {t["name"]: t["row_count"] for t in profile.get("tables", [])}
+    for tbl in overview["tables"]:
+        tbl["row_count"] = row_map.get(tbl["name"])
+    overview["engine"] = profile["engine"]
+    overview["duckdb_ready"] = profile.get("ready", False)
+    return overview
+
+
+@app.post("/api/analyze", tags=["分析"])
 async def analyze(
     request: AnalysisRequest,
     current_user: User = Depends(get_user_from_token),
     chat_db: Session = Depends(get_chat_db),
 ):
-    """执行自然语言分析请求（同步接口）"""
     if not request.query or not request.query.strip():
         raise HTTPException(status_code=400, detail="分析需求不能为空")
 
-    logger.info(f"📊 用户 {current_user.id} 分析请求: {request.query[:60]}...")
-
+    t0 = time.perf_counter()
     session = get_or_create_session(chat_db, current_user.id, request.session_id, request.query)
     history = load_recent_history(chat_db, current_user.id, session.id, limit=6)
     if not history and request.history:
-        history = _build_graph_state(request).get("history", [])
+        history = [h.model_dump() for h in request.history]
     append_user_message(chat_db, session, request.query)
 
+    thread_id = session.id or f"th_{uuid.uuid4().hex[:12]}"
+    trace_run = trace_store.start_trace(
+        query=request.query, mode=request.workspace_mode, session_id=session.id, user_id=current_user.id
+    )
+    graph = await get_unified_graph()
+    initial_state = {
+        **new_turn_reset_fields(),
+        "query": request.query,
+        "original_query": request.query,
+        "workspace_mode": request.workspace_mode,
+        "history": history,
+        "chart_preferences": request.chart_preferences,
+        "user_id": current_user.id,
+        "session_id": session.id,
+        "allow_web_search": request.allow_web_search,
+        "skip_report_llm": False,
+        "selected_files": [],
+    }
+
     try:
-        initial_state = _build_graph_state(request, history_override=history)
-        final_state = app_graph.invoke(initial_state, {"recursion_limit": 15})
-        result = _final_state_to_response(final_state)
-        append_assistant_message(chat_db, session, result)
-
-        # 宠物系统：分析完成后给宠物加经验（非阻塞）
-        try:
-            pet_result = pet_service.on_analysis_complete(chat_db, current_user.id, success=result["success"])
-            if pet_result.get("success", False):
-                result["pet_message"] = pet_result.get("message", "")
-                if "special_event" in pet_result:
-                    result["pet_special_event"] = pet_result["special_event"]
-        except Exception as pet_err:
-            logger.warning(f"⚠️ 宠物系统调用失败（非致命）: {pet_err}")
-
-        return AnalysisResponse(**result, session_id=session.id)
-
-    except Exception as e:
-        logger.error(f"❌ 分析失败: {e}", exc_info=True)
-        error_result = {
-            "success": False,
-            "message": str(e),
-            "data": {},
-            "charts": [],
-            "insights": f"分析失败: {e}",
+        final_state = await graph.ainvoke(
+            initial_state,
+            config={"configurable": {"thread_id": thread_id}, "recursion_limit": 25},
+        )
+        sql_error = final_state.get("sql_error")
+        sql_rows = final_state.get("sql_result") or []
+        ok = not bool(sql_error and not sql_rows and not final_state.get("sub_results"))
+        payload = {
+            "success": ok,
+            "message": "分析完成" if ok else f"未完成查询: {sql_error}",
+            "data": {
+                "intent": final_state.get("intent"),
+                "sql_query": final_state.get("sql_query"),
+                "sql_error": sql_error,
+                "sql_columns": final_state.get("sql_columns") or [],
+                "sql_rows": sql_rows[:100],
+                "engine_used": final_state.get("engine_used"),
+                "guardrail_blocked": bool(final_state.get("guardrail_blocked")),
+                "rag_hits": final_state.get("rag_hits") or [],
+                "follow_up_questions": final_state.get("follow_up_questions") or [],
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+            },
+            "charts": final_state.get("charts") or [],
+            "insights": final_state.get("insights") or "",
+            "session_id": session.id,
+            "react_trace": final_state.get("trace_events") or [],
+            "timestamp": datetime.now().isoformat(),
         }
-        append_assistant_message(chat_db, session, error_result, is_error=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        append_assistant_message(chat_db, session, payload, is_error=not ok)
+
+        trace_run.intent = final_state.get("intent")
+        trace_run.guardrail_blocked = bool(final_state.get("guardrail_blocked"))
+        trace_run.rag_hits = len(final_state.get("rag_hits") or [])
+        trace_run.total_tokens = int(final_state.get("total_tokens") or 0)
+        trace_run.finish(status="ok" if ok else "error", error=sql_error if not ok else None)
+        trace_store.save_trace(trace_run)
+        return payload
+    except Exception as exc:
+        trace_run.finish(status="error", error=str(exc))
+        trace_store.save_trace(trace_run)
+        logger.error(f"分析失败: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/analyze/stream", tags=["分析"])
@@ -298,113 +340,228 @@ async def analyze_stream(
     current_user: User = Depends(get_user_from_token),
     chat_db: Session = Depends(get_chat_db),
 ):
-    """流式分析接口 — 通过 SSE 推送进度和结果"""
-    if not request.query or not request.query.strip():
-        raise HTTPException(status_code=400, detail="分析需求不能为空")
-
+    omni_req = omni_data.AnalyzeRequest(
+        query=request.query,
+        files=[],
+        mode="analysis",
+        workspace_mode=request.workspace_mode or "warehouse",
+        allow_web_search=request.allow_web_search,
+        session_id=request.session_id,
+    )
     session = get_or_create_session(chat_db, current_user.id, request.session_id, request.query)
     history = load_recent_history(chat_db, current_user.id, session.id, limit=6)
-    if not history and request.history:
-        history = _build_graph_state(request).get("history", [])
     append_user_message(chat_db, session, request.query)
-    session_id = session.id
-    user_id = current_user.id
-
-    async def event_generator():
-        initial_state = _build_graph_state(request, history_override=history)
-
-        try:
-            # 使用 astream 逐节点获取状态更新，并累积节点输出作为最终状态。
-            # 旧实现这里还会再 ainvoke 一次完整图，等于每个流式请求跑两遍 LLM/SQL/图表，4C4G 机器很容易卡。
-            final_state = dict(initial_state)
-            async for step_state in app_graph.astream(initial_state, {"recursion_limit": 15}):
-                # step_state is a dict mapping node_name -> node_output
-                for node_name, output in step_state.items():
-                    if isinstance(output, dict):
-                        final_state.update(output)
-                    status_msg = NODE_STATUS_MAP.get(node_name, f"⏳ 正在执行 {node_name}...")
-                    yield f"data: {json.dumps({'type': 'status', 'message': status_msg, 'node': node_name, 'session_id': session_id})}\n\n"
-
-            result = _final_state_to_response(final_state)
-            append_assistant_message_by_session_id(user_id, session_id, result)
-
-            # 宠物系统：分析完成后给宠物加经验
-            pet_result = pet_service.on_analysis_complete(chat_db, user_id, success=result["success"])
-            if pet_result.get("success", False):
-                result["pet_message"] = pet_result.get("message", "")
-                if "special_event" in pet_result:
-                    result["pet_special_event"] = pet_result["special_event"]
-
-            yield f"data: {json.dumps({'type': 'result', 'session_id': session_id, **result})}\n\n"
-
-        except Exception as e:
-            logger.error(f"❌ 流式分析失败: {e}", exc_info=True)
-            error_result = {
-                "success": False,
-                "message": str(e),
-                "data": {},
-                "charts": [],
-                "insights": f"分析失败: {e}",
-            }
-            try:
-                append_assistant_message_by_session_id(user_id, session_id, error_result, is_error=True)
-            except Exception:
-                logger.warning("保存流式错误消息失败", exc_info=True)
-            yield f"data: {json.dumps({'type': 'error', 'session_id': session_id, 'message': str(e)})}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        omni_data.run_unified_sse(omni_req, user_id=current_user.id, session_id=session.id, history=history),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
-# ============ LLM 设置 ============
+# ──────────── Golden SQL 飞轮 ────────────
+
+@app.post("/api/feedback/golden-sql", tags=["反馈飞轮"])
+async def save_golden_sql(
+    req: GoldenSQLRequest,
+    current_user: User = Depends(get_user_from_token),
+):
+    from services.sql_guardrail import validate_and_rewrite_sql
+
+    guard = validate_and_rewrite_sql(
+        req.sql,
+        read_dialect=duckdb_engine.engine_name,
+        target_dialect=duckdb_engine.engine_name,
+        max_rows=500,
+    )
+    if not guard.ok:
+        raise HTTPException(status_code=400, detail=f"仅允许保存通过安全校验的只读 SQL: {'；'.join(guard.errors)}")
+    entry = rag_service.add_golden_sql(
+        question=req.question,
+        sql=guard.sql,
+        dataset=req.dataset,
+        notes=req.notes or f"approved_by:{current_user.username}",
+    )
+    return {"success": True, "entry": entry}
+
+
+@app.get("/api/feedback/golden-sql", tags=["反馈飞轮"])
+async def list_golden_sql(admin: User = Depends(require_admin)):
+    return {"items": rag_service.list_golden_sql()}
+
+
+# ──────────── Observability & Eval Metrics (Admin) ────────────
+
+@app.get("/api/metrics/summary", tags=["可观测性"])
+async def metrics_summary(admin: User = Depends(require_admin)):
+    return trace_store.get_summary()
+
+
+@app.get("/api/metrics/traces", tags=["可观测性"])
+async def metrics_traces(limit: int = 30, admin: User = Depends(require_admin)):
+    return {"traces": trace_store.list_traces(limit=limit)}
+
+
+# ──────────── LLM Settings ────────────
 
 @app.get("/api/settings/llm", tags=["设置"])
-async def get_llm_settings():
-    """获取当前 LLM 配置和可选提供商列表"""
+async def get_llm_settings(admin: User = Depends(require_admin)):
     cfg = get_effective_config()
-    # 推断当前提供商
     current_provider = "custom"
     for key, p in AVAILABLE_PROVIDERS.items():
         if cfg["base_url"].rstrip("/") == p["base_url"].rstrip("/"):
             current_provider = key
             break
+    raw_key = (cfg.get("api_key") or "").strip()
+    has_key = bool(raw_key) and raw_key not in {"", "your_api_key_here", "your_llm_api_key_here"}
+    emb_key = (settings.EMBEDDING_API_KEY or "").strip()
+    has_emb_key = bool(emb_key) and emb_key not in {"", "your_api_key_here", "your_llm_api_key_here"}
     return {
         "current": {
             "provider": current_provider,
             "base_url": cfg["base_url"],
             "model": cfg["model_name"],
-            "has_key": bool(cfg["api_key"]) and cfg["api_key"] != "your_api_key_here",
+            "temperature": cfg.get("temperature", 0.1),
+            "has_key": has_key,
+            "key_preview": mask_api_key(raw_key) if has_key else "",
+            "embedding_base_url": settings.EMBEDDING_BASE_URL or "",
+            "embedding_model": settings.EMBEDDING_MODEL or "BAAI/bge-m3",
+            "has_embedding_key": has_emb_key,
+            "embedding_key_preview": mask_api_key(emb_key) if has_emb_key else "",
         },
         "providers": AVAILABLE_PROVIDERS,
     }
 
 
 @app.post("/api/settings/llm", tags=["设置"])
-async def update_llm_settings(req: LLMSettingsRequest):
-    """切换 LLM 提供商"""
+async def update_llm_settings(
+    req: LLMSettingsRequest,
+    admin: User = Depends(require_admin),
+):
+    current = get_effective_config()
     if req.provider == "custom":
-        if not req.api_key or not req.base_url or not req.model_name:
-            raise HTTPException(status_code=400, detail="自定义模式需要填写 api_key、base_url 和 model_name")
-        configure_llm(api_key=req.api_key, base_url=req.base_url, model_name=req.model_name)
+        base_url = _validate_base_url(req.base_url or current["base_url"])
+        model_name = (req.model_name or "").strip()
+        if not model_name:
+            raise HTTPException(status_code=400, detail="自定义模式需要填写模型名称 (model_name)")
     elif req.provider in AVAILABLE_PROVIDERS:
         p = AVAILABLE_PROVIDERS[req.provider]
-        # 使用 .env 中的 API Key 或系统默认
-        from config import settings
-        configure_llm(base_url=p["base_url"], model_name=p["default_model"])
+        base_url = _validate_base_url(req.base_url or p["base_url"])
+        model_name = (req.model_name or p["default_model"]).strip()
     else:
         raise HTTPException(status_code=400, detail=f"未知提供商: {req.provider}")
+
+    new_key = req.api_key.strip()
+    effective_key = new_key or (current.get("api_key") or "").strip()
+    if not effective_key or effective_key in {"your_api_key_here", "your_llm_api_key_here"}:
+        raise HTTPException(status_code=400, detail="请填写有效的 API Key")
+
+    emb_base = req.embedding_base_url.strip()
+    if emb_base:
+        emb_base = _validate_base_url(emb_base)
+
+    configure_llm(
+        api_key=new_key or None,
+        base_url=base_url,
+        model_name=model_name,
+        temperature=req.temperature,
+        embedding_api_key=req.embedding_api_key.strip() or None,
+        embedding_base_url=emb_base if req.embedding_base_url else None,
+        embedding_model=req.embedding_model.strip() or None,
+    )
+
+    # 热重载 RAG Embedding 客户端（解决启动时无 Key 导致 ChromaDB 永不启用问题）
+    emb_ready = rag_service.reload_embedding_client()
+
+    persisted = False
+    if req.persist_to_env:
+        env_updates = {
+            "LLM_BASE_URL": base_url,
+            "LLM_MODEL_NAME": model_name,
+        }
+        if new_key:
+            env_updates["LLM_API_KEY"] = new_key
+        if req.temperature is not None:
+            env_updates["LLM_TEMPERATURE"] = str(max(0.0, min(2.0, float(req.temperature))))
+        if req.embedding_api_key.strip():
+            env_updates["EMBEDDING_API_KEY"] = req.embedding_api_key.strip()
+        if emb_base:
+            env_updates["EMBEDDING_BASE_URL"] = emb_base
+        if req.embedding_model.strip():
+            env_updates["EMBEDDING_MODEL"] = req.embedding_model.strip()
+        persisted = _persist_env_updates(env_updates)
 
     cfg = get_effective_config()
     return {
         "success": True,
-        "message": f"已切换到 {AVAILABLE_PROVIDERS.get(req.provider, {}).get('name', req.provider)}",
+        "persisted": persisted,
+        "message": f"已保存并切换至 {AVAILABLE_PROVIDERS.get(req.provider, {}).get('name', req.provider)}（{model_name}）"
+        + ("，已写入 backend/.env" if persisted else "（仅当前进程生效）"),
         "config": {
             "base_url": cfg["base_url"],
             "model": cfg["model_name"],
+            "temperature": cfg["temperature"],
+            "has_key": True,
+            "key_preview": mask_api_key(cfg["api_key"]),
+            "embedding_ready": emb_ready,
         },
     }
 
 
-# ============ 异常处理 ============
+@app.post("/api/settings/llm/test", tags=["设置"])
+async def test_llm_connection(
+    req: LLMSettingsRequest,
+    admin: User = Depends(require_admin),
+):
+    import httpx
+
+    current = get_effective_config()
+    if req.provider in AVAILABLE_PROVIDERS:
+        p = AVAILABLE_PROVIDERS[req.provider]
+        base_url = _validate_base_url(req.base_url or p["base_url"])
+        model_name = (req.model_name or p["default_model"]).strip()
+    else:
+        base_url = _validate_base_url(req.base_url or current["base_url"])
+        model_name = (req.model_name or current["model_name"]).strip()
+
+    api_key = req.api_key.strip() or (current.get("api_key") or "").strip()
+    if not api_key or api_key in {"your_api_key_here", "your_llm_api_key_here"}:
+        return {"ok": False, "latency_ms": 0, "message": "未填写 API Key，无法测试连接"}
+
+    t0 = time.perf_counter()
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                headers=headers,
+                json={
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 5,
+                    "temperature": 0,
+                },
+            )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        if resp.status_code == 200:
+            return {
+                "ok": True,
+                "status_code": 200,
+                "latency_ms": latency_ms,
+                "message": f"连接成功 · 模型 {model_name} 响应正常（{latency_ms}ms）",
+            }
+        snippet = resp.text[:220]
+        if resp.status_code == 401:
+            msg = "鉴权失败（401）：API Key 无效或已过期"
+        elif resp.status_code == 404:
+            msg = f"接口或模型不存在（404）：请检查 Base URL 与模型名 {model_name}"
+        else:
+            msg = f"请求返回 {resp.status_code}：{snippet}"
+        return {"ok": False, "status_code": resp.status_code, "latency_ms": latency_ms, "message": msg}
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {"ok": False, "status_code": 0, "latency_ms": latency_ms, "message": f"网络错误：{exc}"}
+
+
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request, exc):
     return JSONResponse(
@@ -413,7 +570,7 @@ async def http_exception_handler(request, exc):
     )
 
 
-# ============ 启动 ============
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run("main:app", host="0.0.0.0", port=8000, log_level="info")

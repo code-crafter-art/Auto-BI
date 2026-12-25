@@ -11,47 +11,86 @@ interface EChartsRendererProps {
   className?: string;
 }
 
+const SAPPHIRE_PALETTE = ["#2563eb", "#0ea5e9", "#059669", "#f59e0b", "#6366f1", "#0f172a"];
+
 function isChartDataPoint(value: number | string | ChartDataPoint): value is ChartDataPoint {
   return typeof value === "object" && value !== null && "value" in value;
 }
 
-/** 不需要 xAxis/yAxis 的图表类型 */
-const AXISLESS_TYPES = new Set(["pie", "radar", "funnel", "treemap", "gauge"]);
+function makeBarGradient(hex: string) {
+  return {
+    type: "linear" as const,
+    x: 0,
+    y: 0,
+    x2: 0,
+    y2: 1,
+    colorStops: [
+      { offset: 0, color: hex },
+      { offset: 1, color: `${hex}aa` },
+    ],
+  };
+}
+
+function makeAreaGradient(hex: string) {
+  return {
+    type: "linear" as const,
+    x: 0,
+    y: 0,
+    x2: 0,
+    y2: 1,
+    colorStops: [
+      { offset: 0, color: `${hex}2e` },
+      { offset: 1, color: `${hex}02` },
+    ],
+  };
+}
 
 function normalizeOption(rawOption: ChartConfig) {
   const chartType = rawOption.type || rawOption.series?.[0]?.type || "bar";
   const series = Array.isArray(rawOption.series) ? rawOption.series : [];
 
-  const base = {
-    backgroundColor: "transparent",
-    grid: { top: 32, right: 24, bottom: 40, left: 56 },
+  const commonTooltip = {
+    backgroundColor: "rgba(11, 16, 27, 0.94)",
+    borderColor: "rgba(255, 255, 255, 0.12)",
+    borderWidth: 1,
+    padding: [9, 13],
+    textStyle: { fontSize: 12, color: "#f8fafc", fontFamily: "var(--font-geist-sans), sans-serif" },
+    extraCssText: "border-radius: 10px; box-shadow: 0 12px 32px rgba(15,23,42,0.22); backdrop-filter: blur(8px);",
   };
 
-  // 饼图 / 环形图
   if (chartType === "pie") {
     const xData = rawOption.xAxis?.data || [];
     const seriesData = series[0]?.data || [];
-    const pieData = seriesData.map((item, idx) => {
-      if (isChartDataPoint(item)) {
-        return { name: item.name ?? xData[idx] ?? `分类${idx + 1}`, value: item.value };
-      }
-      return { name: xData[idx] ?? `分类${idx + 1}`, value: item };
-    });
-
+    const pieData = seriesData.map((item, idx) =>
+      isChartDataPoint(item)
+        ? { name: item.name ?? xData[idx] ?? `分类${idx + 1}`, value: item.value }
+        : { name: xData[idx] ?? `分类${idx + 1}`, value: item }
+    );
     return {
+      color: SAPPHIRE_PALETTE,
       backgroundColor: "transparent",
-      grid: { top: 8, right: 8, bottom: 8, left: 8 },
-      tooltip: rawOption.tooltip || { trigger: "item" },
-      legend: rawOption.legend || { bottom: 0, textStyle: { fontSize: 11, color: "#64748b" } },
+      tooltip: { ...commonTooltip, trigger: "item", ...(rawOption.tooltip || {}) },
+      legend: {
+        bottom: 0,
+        icon: "circle",
+        itemWidth: 8,
+        itemHeight: 8,
+        textStyle: { fontSize: 11, color: "#52525b" },
+        ...(rawOption.legend || {}),
+      },
       series: [
         {
-          name: series[0]?.name || "数据",
+          name: series[0]?.name || "占比",
           type: "pie",
-          radius: ["35%", "65%"],
+          radius: ["50%", "76%"],
+          center: ["50%", "44%"],
+          padAngle: 3,
+          itemStyle: { borderRadius: 6, borderColor: "#ffffff", borderWidth: 1.5 },
           label: { show: false },
           emphasis: {
-            label: { show: true, fontSize: 13, fontWeight: "bold" },
-            itemStyle: { shadowBlur: 10, shadowColor: "rgba(0,0,0,0.15)" },
+            scale: true,
+            scaleSize: 5,
+            label: { show: true, fontSize: 12, fontWeight: 600, color: "#09090b" },
           },
           data: pieData,
         },
@@ -59,106 +98,106 @@ function normalizeOption(rawOption: ChartConfig) {
     };
   }
 
-  // 雷达图
   if (chartType === "radar") {
     const indicator = (rawOption.xAxis?.data || []).map((name) => ({ name }));
     return {
+      color: SAPPHIRE_PALETTE,
       backgroundColor: "transparent",
-      tooltip: rawOption.tooltip || {},
-      legend: rawOption.legend || { textStyle: { fontSize: 11, color: "#64748b" } },
-      radar: { indicator, radius: "65%" },
+      tooltip: { ...commonTooltip, ...(rawOption.tooltip || {}) },
+      legend: { bottom: 0, textStyle: { fontSize: 11, color: "#52525b" }, ...(rawOption.legend || {}) },
+      radar: {
+        indicator,
+        radius: "62%",
+        splitLine: { lineStyle: { color: "#e4e4e7" } },
+        splitArea: { areaStyle: { color: ["#ffffff", "#f8fafc"] } },
+        axisLine: { lineStyle: { color: "#e4e4e7" } },
+      },
       series: series.map((s) => ({
         ...s,
         type: "radar",
+        areaStyle: { opacity: 0.14 },
         data: s.data ? [{ value: s.data }] : [],
       })),
     };
   }
 
-  // 漏斗图
-  if (chartType === "funnel") {
-    const xData = rawOption.xAxis?.data || [];
-    const sData = series[0]?.data || [];
-    const funnelData = sData.map((item, idx) => {
-      if (isChartDataPoint(item)) return { name: item.name || `step${idx + 1}`, value: item.value };
-      return { name: xData[idx] || `step${idx + 1}`, value: item };
-    });
-    return {
-      backgroundColor: "transparent",
-      tooltip: rawOption.tooltip || { trigger: "item" },
-      legend: rawOption.legend || { bottom: 0, textStyle: { fontSize: 11, color: "#64748b" } },
-      series: [{ type: "funnel", data: funnelData, ...series[0] }],
-    };
-  }
-
-  // 矩形树图
-  if (chartType === "treemap") {
-    const xData = rawOption.xAxis?.data || [];
-    const sData = series[0]?.data || [];
-    const treeData = sData.map((item, idx) => {
-      if (isChartDataPoint(item)) return { name: item.name || `item${idx + 1}`, value: item.value };
-      return { name: xData[idx] || `item${idx + 1}`, value: item };
-    });
-    return {
-      backgroundColor: "transparent",
-      tooltip: rawOption.tooltip || { trigger: "item" },
-      series: [{ type: "treemap", data: treeData, ...series[0] }],
-    };
-  }
-
-  // 热力图
-  if (chartType === "heatmap") {
-    return {
-      backgroundColor: "transparent",
-      grid: { top: 32, right: 24, bottom: 40, left: 56 },
-      tooltip: rawOption.tooltip || { position: "top" },
-      xAxis: {
-        type: "category",
-        data: rawOption.xAxis?.data || [],
-        splitArea: { show: true },
-      },
-      yAxis: {
-        type: "category",
-        data: rawOption.yAxis?.data || [],
-        splitArea: { show: true },
-      },
-      visualMap: { min: 0, max: null as unknown as number, calculable: true, orient: "horizontal", left: "center", bottom: 0 },
-      series: series.map((s) => ({ ...s, type: "heatmap", label: { show: true } })),
-    };
-  }
-
-  // 默认: bar / line / area / scatter / 双轴
   const hasDualAxis = series.some((s) => s.yAxisIndex !== undefined);
 
   return {
-    ...base,
-    tooltip: rawOption.tooltip || {
+    color: SAPPHIRE_PALETTE,
+    backgroundColor: "transparent",
+    grid: { top: 30, right: hasDualAxis ? 48 : 20, bottom: 36, left: 52 },
+    tooltip: {
+      ...commonTooltip,
       trigger: "axis",
-      backgroundColor: "rgba(255,255,255,0.95)",
-      borderColor: "#e2e8f0",
-      borderWidth: 1,
-      textStyle: { fontSize: 12, color: "#334155" },
+      axisPointer: {
+        type: chartType === "bar" ? "shadow" : "line",
+        shadowStyle: { color: "rgba(37, 99, 235, 0.05)" },
+        lineStyle: { color: "rgba(37, 99, 235, 0.35)", type: "dashed" },
+      },
+      ...(rawOption.tooltip || {}),
     },
     legend: {
-      ...(rawOption.legend || {}),
+      top: 0,
+      right: 0,
+      icon: "circle",
+      itemWidth: 7,
+      itemHeight: 7,
       textStyle: { fontSize: 11, color: "#64748b" },
+      ...(rawOption.legend || {}),
     },
     xAxis: hasDualAxis
-      ? [{ type: "category", data: rawOption.xAxis?.data || [], axisLine: { lineStyle: { color: "#e2e8f0" } }, axisLabel: { color: "#64748b", fontSize: 11 } }]
-      : { type: "category", data: rawOption.xAxis?.data || [], axisLine: { lineStyle: { color: "#e2e8f0" } }, axisLabel: { color: "#64748b", fontSize: 11 }, axisTick: { alignWithLabel: true } },
+      ? [{
+          type: "category",
+          data: rawOption.xAxis?.data || [],
+          axisLine: { lineStyle: { color: "#e2e8f0" } },
+          axisTick: { show: false },
+          axisLabel: { color: "#64748b", fontSize: 11, margin: 10 },
+        }]
+      : {
+          type: "category",
+          data: rawOption.xAxis?.data || [],
+          axisLine: { lineStyle: { color: "#e2e8f0" } },
+          axisTick: { show: false },
+          axisLabel: { color: "#64748b", fontSize: 11, margin: 10 },
+        },
     yAxis: hasDualAxis
       ? [
-          { type: "value", name: "", splitLine: { lineStyle: { color: "#f1f5f9", type: "dashed" as const } }, axisLabel: { color: "#64748b", fontSize: 11 } },
-          { type: "value", name: "", splitLine: { show: false }, axisLabel: { color: "#64748b", fontSize: 11 }, gridIndex: 0 },
+          { type: "value", splitLine: { lineStyle: { color: "#f1f5f9", type: "dashed" } }, axisLabel: { color: "#64748b", fontSize: 11 } },
+          { type: "value", splitLine: { show: false }, axisLabel: { color: "#64748b", fontSize: 11 } },
         ]
-      : { type: "value", name: "", nameTextStyle: { color: "#94a3b8", fontSize: 11 }, splitLine: { lineStyle: { color: "#f1f5f9", type: "dashed" as const } }, axisLabel: { color: "#64748b", fontSize: 11 } },
-    series: series.map((item: ChartSeries) => ({
-      ...item,
-      type: item.type || (chartType === "area" ? "line" : chartType),
-      ...(chartType === "area" ? { areaStyle: item.areaStyle || {} } : {}),
-      ...(item.type === "line" && chartType !== "line" ? { yAxisIndex: 1 } : {}),
-      ...(!AXISLESS_TYPES.has(chartType) && !hasDualAxis ? { barMaxWidth: 48, itemStyle: { borderRadius: [4, 4, 0, 0], ...(item.itemStyle as object) } } : {}),
-    })),
+      : {
+          type: "value",
+          splitLine: { lineStyle: { color: "#f1f5f9", type: "dashed" } },
+          axisLabel: { color: "#64748b", fontSize: 11 },
+        },
+    series: series.map((item: ChartSeries, idx: number) => {
+      const resolvedType = item.type || (chartType === "area" ? "line" : chartType);
+      const hex = SAPPHIRE_PALETTE[idx % SAPPHIRE_PALETTE.length];
+      return {
+        ...item,
+        type: resolvedType,
+        ...(resolvedType === "line"
+          ? {
+              smooth: 0.35,
+              showSymbol: false,
+              symbolSize: 7,
+              lineStyle: { width: 2.25, color: hex },
+              areaStyle: item.areaStyle || (chartType === "area" ? makeAreaGradient(hex) : undefined),
+            }
+          : {}),
+        ...(resolvedType === "bar"
+          ? {
+              barMaxWidth: 34,
+              itemStyle: {
+                borderRadius: [6, 6, 1, 1],
+                color: makeBarGradient(hex),
+                ...(item.itemStyle as object),
+              },
+            }
+          : {}),
+      };
+    }),
   };
 }
 
@@ -170,7 +209,7 @@ export default function EChartsRenderer({ option, style, className }: EChartsRen
       option={normalizedOption}
       notMerge={true}
       lazyUpdate={true}
-      style={{ width: "100%", height: "360px", ...style }}
+      style={{ width: "100%", height: "300px", ...style }}
       className={className}
     />
   );

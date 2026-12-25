@@ -63,6 +63,7 @@ export interface LLMProviderInfo {
   name: string;
   base_url: string;
   default_model: string;
+  models?: string[];
 }
 
 export interface LLMSettingsResponse {
@@ -70,9 +71,34 @@ export interface LLMSettingsResponse {
     provider: string;
     base_url: string;
     model: string;
+    temperature?: number;
     has_key: boolean;
+    key_preview?: string;
+    embedding_base_url?: string;
+    embedding_model?: string;
+    has_embedding_key?: boolean;
+    embedding_key_preview?: string;
   };
   providers: Record<string, LLMProviderInfo>;
+}
+
+export interface LLMSettingsUpdatePayload {
+  provider: string;
+  api_key?: string;
+  base_url?: string;
+  model_name?: string;
+  temperature?: number;
+  embedding_api_key?: string;
+  embedding_base_url?: string;
+  embedding_model?: string;
+  persist_to_env?: boolean;
+}
+
+export interface LLMTestResponse {
+  ok: boolean;
+  status_code?: number;
+  latency_ms: number;
+  message: string;
 }
 
 /** SSE 流式事件 */

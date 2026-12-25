@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { X, MessageSquare, Trash2, Clock, Loader2 } from "lucide-react";
 
 import { clearChatSessions, deleteChatSession, listChatSessions } from "@/lib/api/client";
@@ -24,37 +24,46 @@ export default function HistoryDialog({ isOpen, onClose, onSelectConversation }:
   const [conversations, setConversations] = useState<ChatSessionSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
 
   useEffect(() => {
     if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCloseRef.current();
+    };
+    window.addEventListener("keydown", onKey);
     let cancelled = false;
-
-    async function loadConversations() {
+    async function load() {
       setLoading(true);
       setError("");
       try {
         const data = await listChatSessions(50, 0);
         if (!cancelled) setConversations(data.sessions || []);
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : "加载历史失败");
+        if (!cancelled) setError(err instanceof Error ? err.message : "加载失败");
       } finally {
         if (!cancelled) setLoading(false);
       }
     }
-
-    void loadConversations();
-    return () => { cancelled = true; };
+    void load();
+    return () => {
+      cancelled = true;
+      window.removeEventListener("keydown", onKey);
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;
 
   const handleClear = async () => {
-    if (!confirm("确认清除所有历史对话记录？")) return;
+    if (!confirm("确认清除全部历史会话？")) return;
     try {
       await clearChatSessions();
       setConversations([]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "清空历史失败");
+      setError(err instanceof Error ? err.message : "清空失败");
     }
   };
 
@@ -63,115 +72,106 @@ export default function HistoryDialog({ isOpen, onClose, onSelectConversation }:
       await deleteChatSession(sessionId);
       setConversations((prev) => prev.filter((item) => item.id !== sessionId));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "删除历史失败");
+      setError(err instanceof Error ? err.message : "删除失败");
     }
   };
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
-      <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-        {/* Header */}
-        <div className="flex items-center justify-between p-5 border-b border-slate-100">
-          <div className="flex items-center gap-3">
-            <div className="p-2 bg-blue-50 text-blue-600 rounded-xl">
-              <MessageSquare size={18} />
-            </div>
-            <div>
-              <h2 className="text-lg font-bold text-slate-800">历史对话</h2>
-              <p className="text-xs text-slate-400">共 {conversations.length} 条记录</p>
-            </div>
+    <div
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/35 p-4 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        className="bezel-outer w-full max-w-lg animate-fade-in-up rounded-[20px] p-1.5"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="bezel-inner overflow-hidden rounded-[15px] bg-white">
+        <div className="flex items-center justify-between border-b border-zinc-100 bg-[#fafbfc] px-5 py-4">
+          <div>
+            <h2 className="text-[15px] font-semibold text-zinc-950">历史会话</h2>
+            <p className="text-[11.5px] text-zinc-500">共 {conversations.length} 条持久化记录</p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1">
             {conversations.length > 0 && (
               <button
-                onClick={handleClear}
-                className="p-2 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
-                title="清除历史"
+                type="button"
+                onClick={() => void handleClear()}
+                className="rounded-lg p-1.5 text-zinc-400 transition-colors hover:bg-rose-50 hover:text-rose-600"
+                title="清空全部"
               >
-                <Trash2 size={16} />
+                <Trash2 size={15} />
               </button>
             )}
             <button
+              type="button"
               onClick={onClose}
-              className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
+              className="rounded-lg p-1.5 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700"
             >
-              <X size={18} />
+              <X size={16} />
             </button>
           </div>
         </div>
 
-        {/* List */}
-        <div className="max-h-[60vh] overflow-y-auto p-4 space-y-2">
+        <div className="max-h-[60vh] overflow-y-auto p-3">
           {loading ? (
-            <div className="text-center py-12 text-slate-400">
-              <Loader2 size={28} className="mx-auto mb-3 animate-spin" />
-              <p className="text-sm">正在加载历史对话...</p>
+            <div className="py-12 text-center text-zinc-400">
+              <Loader2 size={22} className="mx-auto mb-2 animate-spin" />
+              <p className="text-xs">加载中...</p>
             </div>
           ) : error ? (
-            <div className="text-center py-12 text-red-400">
-              <p className="text-sm">{error}</p>
-            </div>
+            <p className="py-10 text-center text-xs text-rose-600">{error}</p>
           ) : conversations.length === 0 ? (
-            <div className="text-center py-12 text-slate-400">
-              <MessageSquare size={40} className="mx-auto mb-3 opacity-40" />
-              <p className="text-sm">暂无历史对话</p>
-              <p className="text-xs mt-1">发送一条分析请求后，对话将自动保存至此</p>
+            <div className="py-12 text-center text-zinc-400">
+              <MessageSquare size={28} className="mx-auto mb-2 opacity-40" />
+              <p className="text-xs">暂无历史会话</p>
             </div>
           ) : (
-            conversations.map((conv) => (
-              <div
-                key={conv.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => {
-                  onSelectConversation(conv.id);
-                  onClose();
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    onSelectConversation(conv.id);
-                    onClose();
-                  }
-                }}
-                className="group flex items-start gap-3 p-3 rounded-xl hover:bg-slate-50 border border-transparent hover:border-slate-200 transition-all cursor-pointer text-left w-full"
-              >
-                <div className="p-1.5 bg-blue-50 text-blue-600 rounded-lg shrink-0 mt-0.5">
-                  <MessageSquare size={14} />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm font-semibold text-slate-700 truncate">{conv.title}</p>
-                  <p className="text-xs text-slate-400 truncate mt-0.5">{conv.preview}</p>
-                  <div className="flex items-center gap-3 mt-1.5">
-                    <span className="flex items-center gap-1 text-[11px] text-slate-400">
-                      <Clock size={11} />
-                      {formatTime(conv.updated_at || conv.created_at)}
-                    </span>
-                    <span className="text-[11px] text-slate-400">{conv.message_count} 条消息</span>
-                  </div>
-                </div>
-                <span
+            <div className="space-y-0.5">
+              {conversations.map((conv) => (
+                <div
+                  key={conv.id}
                   role="button"
                   tabIndex={0}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    void handleDeleteOne(conv.id);
+                  onClick={() => {
+                    onSelectConversation(conv.id);
+                    onClose();
                   }}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      void handleDeleteOne(conv.id);
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectConversation(conv.id);
+                      onClose();
                     }
                   }}
-                  className="opacity-0 group-hover:opacity-100 p-1.5 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
-                  title="删除此对话"
+                  className="group flex items-start gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50"
                 >
-                  <Trash2 size={14} />
-                </span>
-              </div>
-            ))
+                  <MessageSquare size={14} className="mt-1 shrink-0 text-zinc-400" />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[13px] font-medium text-zinc-900">{conv.title}</p>
+                    <p className="mt-0.5 truncate text-[11.5px] text-zinc-500">{conv.preview}</p>
+                    <div className="mt-1 flex items-center gap-3 text-[11px] tabular-nums text-zinc-400">
+                      <span className="inline-flex items-center gap-1">
+                        <Clock size={10} /> {formatTime(conv.updated_at || conv.created_at)}
+                      </span>
+                      <span>{conv.message_count} 条消息</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDeleteOne(conv.id);
+                    }}
+                    className="rounded-md p-1 text-zinc-300 opacity-0 transition-opacity hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100"
+                    title="删除"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
           )}
+        </div>
         </div>
       </div>
     </div>

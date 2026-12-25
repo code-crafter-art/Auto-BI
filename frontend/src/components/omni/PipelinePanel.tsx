@@ -1,45 +1,55 @@
 "use client";
 
-import Image from "next/image";
-import React, { useState, useCallback, useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import MarkdownText from "@/components/chat/MarkdownText";
-import { Play, Code2, Copy, Check, StopCircle, Download, FileText, Sparkles, History, PlusCircle, Cat, Pencil, RotateCcw, X } from "lucide-react";
-import { omniDownloadGeneratedFile } from "@/lib/api/client";
-import type { OmniChatMessage, OmniArtifactRef, OmniMode, OmniOutputType, OmniTaskOptions, StageId, StageStatus, ReActTraceStep } from "./types";
-
-// 🎉 彩蛋系统导入
-import AchievementPopup from "@/components/fun/AchievementPopup";
-import SecretResponse from "@/components/fun/SecretResponse";
-import { checkSecretCommand, unlockAchievement, incrementQueryCount, recordQueryTime, Achievement } from "@/lib/fun/easterEggs";
-
-// 🤖 多智能体系统
+import EChartsRenderer from "@/components/EChartsRenderer";
+import {
+  ArrowRight,
+  ArrowUp,
+  ArrowUpRight,
+  BarChart3,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  Database,
+  Download,
+  FileSpreadsheet,
+  Globe,
+  Layers,
+  Loader2,
+  PanelLeft,
+  PanelRight,
+  Play,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Star,
+  TrendingUp,
+} from "lucide-react";
+import { omniDownloadGeneratedFile, saveGoldenSQL } from "@/lib/api/client";
+import SqlHighlight from "@/components/ui/SqlHighlight";
 import MultiAgentTimeline from "./MultiAgentTimeline";
-import { getAgentRole, actionToStage } from "./AgentRoles";
-
-interface PipelineStage {
-  id: StageId;
-  label: string;
-  icon: string;
-}
-
-const STAGES: PipelineStage[] = [
-  { id: "understand", label: "理解数据", icon: "📖" },
-  { id: "execute", label: "执行分析", icon: "⚡" },
-  { id: "report", label: "生成报告", icon: "📊" },
-];
-
-interface TechDetails {
-  analysis?: string;
-  code?: string;
-  stdout?: string;
-  stderr?: string;
-  reactThoughts?: string[];
-  reactTrace?: ReActTraceStep[];
-  executionTime?: number;
-}
+import type {
+  InterruptPayload,
+  OmniArtifactRef,
+  OmniChatMessage,
+  OmniMode,
+  OmniOutputType,
+  OmniTaskOptions,
+  StageId,
+  StageStatus,
+  TechDetails,
+  WorkspaceRouteMode,
+} from "./types";
 
 interface PipelinePanelProps {
   onSendMessage: (query: string, options: OmniTaskOptions) => void;
+  onResumeInterrupt?: (threadId: string, answer: string, originalQuery: string, options: OmniTaskOptions) => void;
   onCancel: () => void;
   onRunCode: (code: string) => void;
   loading: boolean;
@@ -48,935 +58,856 @@ interface PipelinePanelProps {
   messages: OmniChatMessage[];
   executableCode: string | null;
   techDetails?: TechDetails;
-  showTechDetails?: boolean;
-  onToggleTechDetails?: () => void;
   contextFilenames: string[];
   sessionId?: string | null;
-  onNewSession?: () => void;
-  onOpenHistory?: () => void;
-  hasPetPermission?: boolean;
-  reactThoughts?: string[];
-  showReactTrace?: boolean;
-  onToggleReactTrace?: () => void;
-  onEditMessage?: (messageId: string, newContent: string, options: OmniTaskOptions) => void;
+  sidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
+  inspectorOpen?: boolean;
+  onToggleInspector?: () => void;
   onRegenerate?: (anchorMessageId: string, options: OmniTaskOptions) => void;
+  externalDraft?: string | null;
+  onConsumeExternalDraft?: () => void;
+}
+
+const MODES: { id: WorkspaceRouteMode; label: string; tip: string }[] = [
+  { id: "auto", label: "智能", tip: "自动判断走文件沙箱或数仓" },
+  { id: "warehouse", label: "数仓", tip: "Olist 9 表 DuckDB + 语义层" },
+  { id: "file", label: "文件", tip: "CSV / Excel / Parquet / PDF 沙箱" },
+  { id: "deep", label: "深度归因", tip: "LangGraph Send 并行拆题" },
+];
+
+const STARTER_CARDS = [
+  {
+    Icon: BarChart3,
+    badge: "bg-blue-50 text-blue-600 ring-blue-100",
+    title: "区域销量分布",
+    prompt: "统计各州订单量与客户分布 Top 10",
+  },
+  {
+    Icon: ShieldCheck,
+    badge: "bg-emerald-50 text-emerald-600 ring-emerald-100",
+    title: "物流履约时效",
+    prompt: "计算已送达订单的准时送达率与平均配送天数",
+  },
+  {
+    Icon: TrendingUp,
+    badge: "bg-amber-50 text-amber-600 ring-amber-100",
+    title: "品类营收排行",
+    prompt: "营收最高的产品分类 Top 10（英文品类）",
+  },
+  {
+    Icon: Layers,
+    badge: "bg-indigo-50 text-indigo-600 ring-indigo-100",
+    title: "多维深度归因",
+    prompt: "全面深度分析 Olist 订单趋势、地域分布与延迟对评分的影响",
+  },
+];
+
+function exportRowsToCsv(columns: string[], rows: Record<string, unknown>[], filename = "result.csv") {
+  const esc = (v: unknown) => {
+    const s = v == null ? "" : String(v);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const csv = [columns.join(","), ...rows.map((r) => columns.map((c) => esc(r[c])).join(","))].join("\n");
+  const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 async function downloadArtifact(filename: string) {
   const blob = await omniDownloadGeneratedFile(filename);
   const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
   URL.revokeObjectURL(url);
 }
 
-function ArtifactChips({ artifacts }: { artifacts?: OmniArtifactRef[] }) {
-  if (!artifacts?.length) return null;
+/* Signature Hex/Databricks-inspired Tabbed Artifact Card */
+function ArtifactCard({
+  msg,
+  loading,
+  onRunCode,
+}: {
+  msg: OmniChatMessage;
+  loading: boolean;
+  onRunCode: (code: string) => void;
+}) {
+  const hasCharts = Boolean((msg.charts && msg.charts.length > 0) || (msg.chartImages && msg.chartImages.length > 0));
+  const sqlCols = useMemo(
+    () => (msg.sqlColumns?.length ? msg.sqlColumns : msg.sqlRows?.length ? Object.keys(msg.sqlRows[0]) : []),
+    [msg.sqlColumns, msg.sqlRows]
+  );
+  const hasTable = Boolean(msg.sqlRows && msg.sqlRows.length > 0 && sqlCols.length > 0);
+  const hasSql = Boolean(msg.sqlQuery);
+  const hasCode = Boolean(msg.techDetails?.code || msg.techDetails?.stdout || msg.techDetails?.stderr);
+  const hasSubs = Boolean(msg.subResults && msg.subResults.length > 0);
+
+  const tabs = useMemo(() => {
+    const t: { id: "chart" | "table" | "sql" | "subs" | "code"; label: string }[] = [];
+    if (hasCharts) t.push({ id: "chart", label: "图表" });
+    if (hasTable) t.push({ id: "table", label: `数据表 (${msg.sqlRowCount ?? msg.sqlRows?.length ?? 0})` });
+    if (hasSql) t.push({ id: "sql", label: "SQL" });
+    if (hasSubs) t.push({ id: "subs", label: `并行子查询 (${msg.subResults?.length || 0})` });
+    if (hasCode) t.push({ id: "code", label: "Python" });
+    return t;
+  }, [hasCharts, hasTable, hasSql, hasSubs, hasCode, msg.sqlRowCount, msg.sqlRows?.length, msg.subResults?.length]);
+
+  const [selectedTab, setSelectedTab] = useState<"chart" | "table" | "sql" | "subs" | "code">(tabs[0]?.id || "sql");
+  const [copied, setCopied] = useState(false);
+  const [goldenSaved, setGoldenSaved] = useState(Boolean(msg.goldenSaved));
+  const [editedCode, setEditedCode] = useState<string | null>(null);
+  const activeTab = tabs.some((x) => x.id === selectedTab) ? selectedTab : tabs[0]?.id || "sql";
+  const codeDraft = editedCode ?? msg.techDetails?.code ?? "";
+
+  if (tabs.length === 0) return null;
+
+  const handleSaveGolden = async () => {
+    if (!msg.sqlQuery || !msg.originalQuery || goldenSaved) return;
+    try {
+      await saveGoldenSQL({ question: msg.originalQuery, sql: msg.sqlQuery });
+      setGoldenSaved(true);
+    } catch {
+      alert("仅允许保存通过安全校验的只读 SQL");
+    }
+  };
+
   return (
-    <div className="mt-3 flex flex-wrap gap-1.5">
-      {artifacts.map((artifact) => (
-        <button
-          key={artifact.filename}
-          type="button"
-          onClick={() => downloadArtifact(artifact.filename).catch(() => alert("下载失败，请稍后重试"))}
-          className="inline-flex max-w-[220px] items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100 transition-colors"
-          title={`下载 ${artifact.filename}`}
-        >
-          <FileText size={11} className="shrink-0" />
-          <span className="truncate">{artifact.filename}</span>
-          <Download size={10} className="shrink-0" />
-        </button>
-      ))}
+    <div className="mt-4 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+      {/* Tab bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-zinc-50/70 px-3.5">
+        <div className="flex items-center gap-4">
+          {tabs.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSelectedTab(tab.id)}
+                className={`relative py-2.5 text-[12px] font-medium transition-colors ${
+                  active ? "text-zinc-950" : "text-zinc-400 hover:text-zinc-700"
+                }`}
+              >
+                {tab.label}
+                {active && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-blue-600" />}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2 py-1.5">
+          {activeTab === "sql" && (
+            <>
+              <span
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
+                  msg.guardrailBlocked ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"
+                }`}
+              >
+                {msg.guardrailBlocked ? <ShieldAlert size={10.5} /> : <ShieldCheck size={10.5} />}
+                {msg.guardrailBlocked ? "AST 已拦截" : "只读已校验"}
+              </span>
+              {!msg.guardrailBlocked && msg.originalQuery && (
+                <button
+                  type="button"
+                  onClick={() => void handleSaveGolden()}
+                  disabled={goldenSaved}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                    goldenSaved ? "bg-amber-50 text-amber-700" : "text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900"
+                  }`}
+                >
+                  <Star size={10.5} className={goldenSaved ? "fill-amber-500 text-amber-500" : ""} />
+                  {goldenSaved ? "已收藏" : "存为 Golden"}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(msg.sqlQuery || "");
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1600);
+                }}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10.5px] text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900"
+              >
+                {copied ? <Check size={11} /> : <Copy size={11} />}
+                {copied ? "已复制" : "复制"}
+              </button>
+            </>
+          )}
+          {activeTab === "table" && hasTable && (
+            <button
+              type="button"
+              onClick={() => exportRowsToCsv(sqlCols, msg.sqlRows || [])}
+              className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-white px-2 py-0.5 text-[10.5px] font-medium text-zinc-600 hover:bg-zinc-50 hover:text-zinc-950"
+            >
+              <Download size={10.5} /> 导出 CSV
+            </button>
+          )}
+          {activeTab === "code" && codeDraft && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => onRunCode(codeDraft)}
+              className="inline-flex items-center gap-1 rounded bg-zinc-900 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50"
+            >
+              <Play size={10} /> 重跑
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Tab Body */}
+      {activeTab === "chart" && (
+        <div className="space-y-4 p-4">
+          {msg.charts?.map((c, idx) => (
+            <div key={idx}>
+              <p className="mb-2 text-[12.5px] font-semibold text-zinc-900">{c.title}</p>
+              <EChartsRenderer option={c} style={{ height: "300px" }} />
+            </div>
+          ))}
+          {msg.chartImages?.map((img, idx) => (
+            <figure key={idx} className="overflow-hidden rounded-lg border border-zinc-100">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={img.src} alt={img.title} className="max-h-[400px] w-full object-contain bg-white" />
+              <figcaption className="border-t border-zinc-100 bg-zinc-50 px-3 py-1.5 text-[11px] text-zinc-500">
+                {img.title}
+              </figcaption>
+            </figure>
+          ))}
+        </div>
+      )}
+
+      {activeTab === "table" && hasTable && (
+        <div className="max-h-[340px] overflow-auto">
+          <table className="w-full border-collapse text-left text-[12px] tabular-nums">
+            <thead className="sticky top-0 bg-zinc-50">
+              <tr>
+                {sqlCols.map((c) => (
+                  <th key={c} className="whitespace-nowrap border-b border-zinc-200 px-3.5 py-2 text-[11px] font-medium text-zinc-500">
+                    {c}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-100 font-mono text-zinc-700">
+              {(msg.sqlRows || []).slice(0, 50).map((row, idx) => (
+                <tr key={idx} className="hover:bg-zinc-50/80">
+                  {sqlCols.map((c) => (
+                    <td key={c} className="whitespace-nowrap px-3.5 py-2">
+                      {row[c] == null ? <span className="text-zinc-300">null</span> : String(row[c])}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {activeTab === "sql" && (
+        <div className="bg-[#0b101b]">
+          <div className="flex items-center justify-between border-b border-white/[0.06] px-3.5 py-1.5 text-[10.5px] font-mono text-slate-400">
+            <span>query.sql</span>
+            <span className="text-slate-500">{msg.engineUsed || "duckdb"} · read-only</span>
+          </div>
+          <SqlHighlight code={msg.sqlQuery || ""} className="max-h-72 py-3" />
+        </div>
+      )}
+
+      {activeTab === "subs" && hasSubs && (
+        <div className="divide-y divide-zinc-100">
+          {(msg.subResults || []).map((sr, i) => (
+            <div key={i} className="space-y-2 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${sr.ok ? "bg-emerald-500" : "bg-rose-500"}`} />
+                  <span className="font-semibold text-zinc-900">{sr.question}</span>
+                </div>
+                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-zinc-400">
+                  {sr.ok ? `${sr.row_count ?? 0} 行 · ${sr.duration_ms ?? 0}ms` : "失败"}
+                </span>
+              </div>
+              {sr.error && (
+                <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11.5px] text-rose-700">
+                  {sr.error}
+                </p>
+              )}
+              {sr.sql_query && (
+                <div className="overflow-hidden rounded-lg border border-zinc-800 bg-[#0b101b]">
+                  <SqlHighlight code={sr.sql_query} className="max-h-40 py-2" />
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {activeTab === "code" && (
+        <div className="space-y-2 p-3">
+          {codeDraft && (
+            <textarea
+              value={codeDraft}
+              onChange={(e) => setEditedCode(e.target.value)}
+              spellCheck={false}
+              className="code-editor min-h-[120px] w-full resize-y rounded-lg bg-[#0f1117] p-3 text-zinc-200"
+            />
+          )}
+          {msg.techDetails?.stdout && (
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-2.5 font-mono text-[11px] text-zinc-700">
+              {msg.techDetails.stdout}
+            </pre>
+          )}
+          {msg.techDetails?.stderr && (
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-rose-200 bg-rose-50 p-2.5 font-mono text-[11px] text-rose-700">
+              {msg.techDetails.stderr}
+            </pre>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
-function ChartFigure({ image }: { image: { src: string; title: string; filename?: string } }) {
-  const [error, setError] = useState(false);
-
-  if (error) {
-    return (
-      <div className="my-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-center">
-        <p className="text-xs text-amber-700">⚠️ 图表加载失败</p>
-        <p className="mt-1 text-[10px] text-amber-600">{image.title}</p>
-      </div>
-    );
-  }
-
+function ClarifyPanel({
+  interrupt,
+  threadId,
+  disabled,
+  onSelect,
+}: {
+  interrupt: InterruptPayload;
+  threadId: string;
+  disabled: boolean;
+  onSelect: (tid: string, answer: string, orig: string) => void;
+}) {
+  const [custom, setCustom] = useState("");
   return (
-    <figure className="my-3 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
-        src={image.src}
-        alt={image.title}
-        className="h-auto max-w-full"
-        style={{ maxHeight: "460px", objectFit: "contain" }}
-        loading="lazy"
-        onError={() => setError(true)}
-      />
-      <figcaption className="border-t border-slate-100 bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
-        {image.title}
-      </figcaption>
-    </figure>
+    <div className="mt-3 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4">
+      <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+        需要确认口径 · HITL Pause
+      </p>
+      <p className="mt-1.5 text-[14px] font-medium text-zinc-900">{interrupt.question}</p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        {(interrupt.options || []).map((opt) => (
+          <button
+            key={opt}
+            type="button"
+            disabled={disabled}
+            onClick={() => onSelect(threadId, opt, interrupt.original_query || "")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[12.5px] font-medium text-zinc-800 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:border-zinc-950 hover:bg-zinc-950 hover:text-white disabled:opacity-50"
+          >
+            {opt}
+            <ArrowRight size={12} />
+          </button>
+        ))}
+      </div>
+      <div className="mt-3 flex gap-2">
+        <input
+          type="text"
+          value={custom}
+          onChange={(e) => setCustom(e.target.value)}
+          placeholder="或输入自定义补充..."
+          disabled={disabled}
+          className="flex-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[12.5px] text-zinc-900 placeholder:text-zinc-400 outline-none focus:border-zinc-900"
+        />
+        <button
+          type="button"
+          disabled={disabled || !custom.trim()}
+          onClick={() => {
+            onSelect(threadId, custom.trim(), interrupt.original_query || "");
+            setCustom("");
+          }}
+          className="rounded-lg bg-zinc-950 px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:bg-zinc-800 disabled:opacity-40"
+        >
+          继续
+        </button>
+      </div>
+    </div>
   );
 }
 
-function MessageWithCharts({ msg }: { msg: OmniChatMessage }) {
-  const images = msg.type === "image" && msg.imageData
-    ? [{ src: msg.imageData, title: msg.content || "分析图表" }]
-    : msg.chartImages || [];
+function StepperSummary({
+  msg,
+  isLive,
+  liveText,
+  fallbackTrace,
+  executionTime,
+  totalTokens,
+}: {
+  msg: OmniChatMessage;
+  isLive: boolean;
+  liveText?: string | null;
+  fallbackTrace?: TechDetails;
+  executionTime?: number;
+  totalTokens?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const trace = msg.techDetails?.reactTrace || (isLive ? fallbackTrace?.reactTrace : undefined) || [];
+  const thoughts = msg.techDetails?.reactThoughts || (isLive ? fallbackTrace?.reactThoughts : undefined) || [];
+  const hasDetail = trace.length > 0 || thoughts.length > 0;
+  const duration = msg.techDetails?.executionTime ?? executionTime;
+  const tokens = msg.techDetails?.totalTokens ?? totalTokens;
 
-  if (images.length === 0) return <MarkdownText text={msg.content} />;
+  return (
+    <div className="mb-3">
+      <button
+        type="button"
+        onClick={() => hasDetail && setOpen((v) => !v)}
+        className={`inline-flex max-w-full items-center gap-2 rounded-full border border-zinc-200/90 bg-zinc-50 px-3 py-1 text-[11.5px] text-zinc-600 transition-colors ${
+          hasDetail ? "hover:border-zinc-300 hover:bg-zinc-100/80" : "cursor-default"
+        }`}
+      >
+        {isLive ? (
+          <Loader2 size={12} className="shrink-0 animate-spin text-zinc-700" />
+        ) : msg.type === "error" ? (
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500" />
+        ) : (
+          <CheckCircle2 size={12} className="shrink-0 text-emerald-600" />
+        )}
+        <span className="truncate">
+          {isLive
+            ? liveText || "正在执行分析..."
+            : `已完成${trace.length ? ` · ${trace.length} 步` : ""}${msg.engineUsed ? ` · ${msg.engineUsed}` : ""}`}
+        </span>
+        {duration != null && !isLive && (
+          <span className="font-mono text-[10.5px] tabular-nums text-zinc-400">{duration.toFixed(2)}s</span>
+        )}
+        {hasDetail && (
+          <span className="text-zinc-400">{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>
+        )}
+      </button>
 
-  const blocks = msg.content.split(/\n{2,}/);
-  const used = new Set<number>();
-  const rendered: React.ReactNode[] = [];
-
-  blocks.forEach((block, blockIndex) => {
-    rendered.push(<MarkdownText key={`text-${blockIndex}`} text={block} />);
-    images.forEach((image, imageIndex) => {
-      if (used.has(imageIndex)) return;
-      const marker = new RegExp(`(?:图|Figure|Fig\\.)\\s*${imageIndex + 1}(?!\\d)`, "i");
-      if (marker.test(block)) {
-        used.add(imageIndex);
-        rendered.push(<ChartFigure key={`chart-${imageIndex}`} image={image} />);
-      }
-    });
-  });
-
-  images.forEach((image, imageIndex) => {
-    if (!used.has(imageIndex)) rendered.push(<ChartFigure key={`chart-tail-${imageIndex}`} image={image} />);
-  });
-
-  return <>{rendered}</>;
+      {open && hasDetail && (
+        <div className="mt-2 rounded-xl border border-zinc-200/90 bg-white p-3.5">
+          <MultiAgentTimeline
+            trace={trace}
+            thoughts={thoughts}
+            executionTime={duration}
+            totalTokens={tokens}
+            sandboxMode={msg.sandboxMode || msg.techDetails?.sandboxMode}
+          />
+        </div>
+      )}
+    </div>
+  );
 }
 
 export default function PipelinePanel({
   onSendMessage,
+  onResumeInterrupt,
   onCancel,
   onRunCode,
   loading,
   streamingStatus,
-  stageStatuses,
   messages,
-  executableCode,
   techDetails,
-  showTechDetails,
-  onToggleTechDetails,
   contextFilenames,
-  sessionId,
-  onNewSession,
-  onOpenHistory,
-  hasPetPermission,
-  reactThoughts,
-  showReactTrace,
-  onToggleReactTrace,
-  onEditMessage,
+  sidebarOpen = true,
+  onToggleSidebar,
+  inspectorOpen = false,
+  onToggleInspector,
   onRegenerate,
+  externalDraft,
+  onConsumeExternalDraft,
 }: PipelinePanelProps) {
   const [query, setQuery] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editDraft, setEditDraft] = useState("");
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceRouteMode>("auto");
   const [selectedMode, setSelectedMode] = useState<OmniMode>("analysis");
   const [outputType, setOutputType] = useState<OmniOutputType>("auto");
-  const [editedCode, setEditedCode] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const [allowWebSearch, setAllowWebSearch] = useState(false);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  // Close mode menu on outside click / Escape
   useEffect(() => {
-    if (!menuOpen) return;
-    const handleClick = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMenuOpen(false);
-    };
-    document.addEventListener("mousedown", handleClick);
-    document.addEventListener("keydown", handleKey);
-    return () => {
-      document.removeEventListener("mousedown", handleClick);
-      document.removeEventListener("keydown", handleKey);
-    };
-  }, [menuOpen]);
+    if (!externalDraft) return;
+    const t = window.setTimeout(() => {
+      setQuery(externalDraft);
+      onConsumeExternalDraft?.();
+      textareaRef.current?.focus();
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [externalDraft, onConsumeExternalDraft]);
 
-  // 🎉 彩蛋系统状态
-  const [achievementPopup, setAchievementPopup] = useState<Achievement | null>(null);
-  const [secretResponse, setSecretResponse] = useState<{ effect: string; message: string; emoji: string } | null>(null);
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, loading]);
 
-  // Helper: show the first newly-unlocked achievement
-  const showFirstAchievement = useCallback((unlocked: Achievement[]) => {
-    if (unlocked.length > 0) {
-      setAchievementPopup(unlocked[0]);
-    }
-  }, []);
+  const currentOptions = useCallback(
+    (): OmniTaskOptions => ({
+      mode: selectedMode,
+      workspaceMode,
+      outputType: selectedMode === "transform" && outputType === "auto" ? "table" : outputType,
+      allowWebSearch,
+    }),
+    [allowWebSearch, outputType, selectedMode, workspaceMode]
+  );
 
-  // Update edited code whenever new executable code arrives
-  React.useEffect(() => {
-    if (!executableCode) return;
-    const timer = window.setTimeout(() => setEditedCode(executableCode), 0);
-    return () => window.clearTimeout(timer);
-  }, [executableCode]);
-
-  const startEdit = (msg: OmniChatMessage) => {
-    setEditingId(msg.id);
-    setEditDraft(msg.content);
-  };
-
-  const cancelEdit = () => {
-    setEditingId(null);
-    setEditDraft("");
-  };
-
-  const confirmEdit = (msgId: string) => {
-    const trimmed = editDraft.trim();
-    if (!trimmed) return;
-    onEditMessage?.(msgId, trimmed, { mode: selectedMode, outputType });
-    setEditingId(null);
-    setEditDraft("");
-  };
-
-  const handleRegenerate = (msgId: string) => {
-    onRegenerate?.(msgId, { mode: selectedMode, outputType });
-  };
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!query.trim() || loading) return;
-
-    // 🎉 检查秘密指令
-    const secretCheck = checkSecretCommand(query.trim());
-    if (secretCheck.found && secretCheck.result) {
-      setSecretResponse(secretCheck.result);
-
-      // 解锁对应的成就并弹出提示
-      const command = query.trim().toLowerCase();
-      const achievementMap: Record<string, string> = {
-        '/secret': 'curious_cat',
-        '/coffee': 'coffee_lover',
-        '/redpill': 'matrix_fan',
-        '/dance': 'party_animal',
-      };
-      const achId = achievementMap[command];
-      if (achId) {
-        const unlocked = unlockAchievement(achId);
-        if (unlocked) setAchievementPopup(unlocked);
-      }
-
-      setQuery("");
-      return;
-    }
-
-    // 正常查询流程
-    const effectiveOutputType: OmniOutputType = selectedMode === "transform" && outputType === "auto" ? "table" : outputType;
-    onSendMessage(query.trim(), { mode: selectedMode, outputType: effectiveOutputType });
-
-    // 🎉 记录查询次数并检查成就
-    const { unlocked: countAchievements } = incrementQueryCount();
-    const { unlocked: timeAchievements } = recordQueryTime();
-    showFirstAchievement([...countAchievements, ...timeAchievements]);
-
+  const submit = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const trimmed = query.trim();
+    if (!trimmed || loading) return;
+    onSendMessage(trimmed, currentOptions());
     setQuery("");
+    if (textareaRef.current) textareaRef.current.style.height = "auto";
   };
 
-  const handleRunEditedCode = useCallback(() => {
-    if (!editedCode.trim() || loading) return;
-    onRunCode(editedCode.trim());
-  }, [editedCode, loading, onRunCode]);
-
-  const handleCopyCode = useCallback(async () => {
-    if (!editedCode) return;
-    try {
-      await navigator.clipboard.writeText(editedCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // fallback
-    }
-  }, [editedCode]);
-
-  const chatEndRef = React.useRef<HTMLDivElement>(null);
-  React.useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
-
-  const [dotCount, setDotCount] = useState(0);
-  useEffect(() => {
-    if (!loading) {
-      const resetTimer = window.setTimeout(() => setDotCount(0), 0);
-      return () => window.clearTimeout(resetTimer);
-    }
-    const timer = window.setInterval(() => setDotCount((c) => (c + 1) % 4), 500);
-    return () => window.clearInterval(timer);
-  }, [loading]);
-
-  const getStageStatus = (id: StageId) => stageStatuses[id] || "idle";
-
-  // 🤖 当前活跃智能体（基于 ReAct trace 最后一个 action）
-  const currentAgent = React.useMemo(() => {
-    const trace = techDetails?.reactTrace;
-    if (!trace || trace.length === 0) return null;
-    const lastStep = trace[trace.length - 1];
-    return getAgentRole(lastStep.action);
-  }, [techDetails?.reactTrace]);
-
-  const quickPrompts = selectedMode === "transform"
-    ? ["清洗缺失值和重复行，并导出新的结果表", "按关键字段合并多个表，并生成汇总 CSV", "识别异常值，新增标记列并保存处理后的数据"]
-    : ["检查缺失值、重复行和异常值", "分析销售额、利润率和趋势变化", "对比渠道、地区或品类表现", "生成一份经营分析摘要"];
+  const hasMessages = messages.length > 0;
 
   return (
-    <div className="flex flex-col h-full bg-[#eef3fa]">
-      {/* Pipeline progress bar */}
-      <div className="bg-white border-b border-[#e2e6ed] px-3 pt-2.5 pb-2 shadow-sm sm:px-4 sm:pt-3">
-        {/* Top bar: version switcher only - Profile moved to Sidebar */}
-        <div className="flex justify-between items-center -mt-1 mb-1 gap-2">
-          {/* 旧版入口已移除 */}
-          <div className="flex items-center gap-1.5">
-            {sessionId && (
-              <span className="hidden rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 sm:inline-flex" title={sessionId}>
-                上下文已开启
-              </span>
-            )}
-            {onOpenHistory && (
-              <button
-                type="button"
-                onClick={onOpenHistory}
-                className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10px] text-slate-500 transition-colors hover:bg-[#ede9fe]/50 hover:text-[#6d28d9]"
-                title="打开 Workspace 历史上下文"
-              >
-                <History size={11} />
-                历史
-              </button>
-            )}
-            {onNewSession && (
-              <button
-                type="button"
-                onClick={onNewSession}
-                className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10px] text-slate-500 transition-colors hover:bg-emerald-50 hover:text-emerald-700"
-                title="开启新的 Workspace 上下文"
-                disabled={loading}
-              >
-                <PlusCircle size={11} />
-                新上下文
-              </button>
-            )}
-            {/* 🐾 宠物入口 - 仅对有权限用户显示 */}
-            {hasPetPermission && (
-              <button
-                type="button"
-                onClick={() => window.open('/pet', '_blank')}
-                className="inline-flex items-center gap-1 rounded-full bg-[#fdf4ff] px-2 py-1 text-[10px] text-[#a855f7] transition-all hover:bg-[#fae8ff] hover:text-[#9333ea]"
-                title="打开你的数据精灵宠物"
-              >
-                <span>🐾</span>
-                <span>我的宠物</span>
-              </button>
-            )}
-          </div>
+    <div className="flex h-full flex-col bg-white">
+      {/* Minimal 52px Topbar */}
+      <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-zinc-200/80 bg-white px-3.5 sm:px-5">
+        <div className="flex min-w-0 items-center gap-2">
+          {onToggleSidebar && (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              className={`rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 ${
+                sidebarOpen ? "md:hidden" : ""
+              }`}
+              title="展开侧边栏"
+            >
+              <PanelLeft size={16} />
+            </button>
+          )}
+          <h1 className="truncate text-[13px] font-medium text-zinc-700">
+            {hasMessages
+              ? messages[0]?.content?.slice(0, 36) || "分析会话"
+              : "新分析"}
+          </h1>
         </div>
-        {/* Overall progress bar */}
-        {STAGES.some((s) => getStageStatus(s.id) !== "idle") && (
-          <div className="w-full h-1 bg-slate-100 rounded-full mb-3 overflow-hidden">
-            <div
-              className="h-full bg-gradient-to-r from-[#7c3aed] via-[#a78bfa] to-[#7c3aed] rounded-full transition-all duration-700 ease-out"
-              style={{
-                width: `${Math.round(
-                  (STAGES.filter((s) => getStageStatus(s.id) === "done").length /
-                    STAGES.length) *
-                    100
-                )}%`,
-              }}
-            />
-          </div>
-        )}
 
-        {/* Active agent indicator */}
-        {loading && currentAgent && (
-          <div className="mb-2 flex items-center gap-2 rounded-xl border bg-white px-3 py-1.5 shadow-sm animate-fade-in-up">
-            <span className="text-base">{currentAgent.icon}</span>
-            <div className="min-w-0">
-              <span className="text-[10px] font-semibold text-slate-500">当前智能体</span>
-              <div className="flex items-center gap-1.5">
-                <span className={`text-xs font-bold ${currentAgent.color}`}>{currentAgent.name}</span>
-                <span className="text-[10px] text-slate-400">{currentAgent.description}</span>
-              </div>
-            </div>
-            <span className="ml-auto relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#7c3aed] opacity-75" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-[#7c3aed]" />
-            </span>
-          </div>
-        )}
-
-        {/* Step indicators */}
-        <div className="flex items-center justify-between gap-1" role="status" aria-live="polite" aria-label={streamingStatus || "Agent pipeline status"}>
-          {STAGES.map((stage, i) => {
-            const status = getStageStatus(stage.id);
-            const isActive = status === "active";
-            return (
-              <React.Fragment key={stage.id}>
-                <div className="flex flex-col items-center gap-1 min-w-0">
-                  {/* Icon circle */}
-                  <div
-                    className={`relative h-8 w-8 rounded-full flex items-center justify-center text-[11px] font-bold transition-all duration-500 sm:h-9 sm:w-9 sm:text-xs ${
-                      isActive
-                        ? "bg-[#7c3aed] text-white ring-4 ring-[#ede9fe] shadow-lg shadow-[#7c3aed]/20 scale-110"
-                        : status === "done"
-                        ? "bg-[#5b6478] text-white"
-                        : status === "error"
-                        ? "bg-red-500 text-white"
-                        : "bg-slate-100 text-slate-400"
-                    }`}
-                    title={`${stage.label}${status === "error" ? " — 出错" : ""}`}
-                  >
-                    {status === "done" ? (
-                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" />
-                      </svg>
-                    ) : status === "error" ? (
-                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
-                      </svg>
-                    ) : (
-                      <span>{stage.icon}</span>
-                    )}
-                    {/* Active rotating dashed ring */}
-                    {isActive && (
-                      <span className="absolute -inset-1.5 rounded-full border-2 border-[#7c3aed]/50 border-dashed animate-rotate-dash" />
-                    )}
-                  </div>
-                  {/* Label with animated dots for active step */}
-                  <span
-                    className={`text-[10px] font-medium whitespace-nowrap transition-colors duration-300 ${
-                      isActive
-                        ? "text-[#7c3aed] font-semibold"
-                        : status === "done"
-                        ? "text-[#7c3aed]"
-                        : status === "error"
-                        ? "text-red-600"
-                        : "text-slate-400"
-                    }`}
-                  >
-                    {isActive ? (
-                      <span className="flex items-center gap-1">
-                        <span className="relative flex h-1.5 w-1.5">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#a78bfa] opacity-75" />
-                          <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-[#7c3aed]" />
-                        </span>
-                        {stage.label}
-                        <span className="font-mono text-[#7c3aed]">
-                          {".".repeat(dotCount)}{" ".repeat(3 - dotCount)}
-                        </span>
-                      </span>
-                    ) : (
-                      stage.label
-                    )}
-                  </span>
-                  {/* Streaming status for active step — shown below label */}
-                  {isActive && streamingStatus && (
-                    <span className="text-[9px] text-[#7c3aed]/70 whitespace-nowrap max-w-[90px] truncate group-hover:max-w-none transition-all">
-                      {streamingStatus}
-                    </span>
-                  )}
-                </div>
-                {i < STAGES.length - 1 && (
-                  <div className="flex-1 mx-1 relative">
-                    <div
-                      className={`h-0.5 rounded-full transition-colors duration-500 ${
-                        status === "done" ? "bg-[#7c3aed]/30" : "bg-slate-200"
-                      }`}
-                    />
-                    {isActive && (
-                      <div className="absolute top-0 left-0 h-0.5 rounded-full bg-[#a78bfa] animate-pulse" style={{ width: "60%" }} />
-                    )}
-                  </div>
-                )}
-              </React.Fragment>
-            );
-          })}
-
+        {/* Clean Segmented Control */}
+        <div className="hidden items-center rounded-lg bg-zinc-100 p-0.5 sm:flex">
+          {MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              title={m.tip}
+              onClick={() => setWorkspaceMode(m.id)}
+              className={`rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-all ${
+                workspaceMode === m.id
+                  ? "bg-white text-zinc-950 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+                  : "text-zinc-500 hover:text-zinc-900"
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
         </div>
-      </div>
 
-      {/* Chat / Output area */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-3 sm:p-4 sm:space-y-4" id="omni-chat-area">
-        {messages.length === 0 && (
-          <div className="flex min-h-full items-center justify-center px-2 py-8 text-center">
-            <div className="w-full max-w-2xl rounded-2xl border border-[#e2e6ed] bg-white/75 p-4 shadow-sm sm:rounded-3xl sm:p-6">
-              <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#ede9fe] text-2xl">
-                🔬
-              </div>
-              <p className="text-base font-semibold text-[#1e2330]">选择数据文件，然后描述分析问题</p>
-              <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-[#5b6478]">
-                左侧勾选文件作为本次分析范围，Agent 会读取样本结构、生成代码并输出图表、表格或报告。
-              </p>
+        <div className="flex items-center gap-1.5">
+          {onToggleInspector && (
+            <button
+              type="button"
+              onClick={onToggleInspector}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors ${
+                inspectorOpen
+                  ? "border-zinc-900 bg-zinc-900 text-white"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-950"
+              }`}
+              title="数据预览与产物面板"
+            >
+              <PanelRight size={14} />
+              <span className="hidden md:inline">检查器</span>
+            </button>
+          )}
+        </div>
+      </header>
 
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[10px] text-[#5b6478]">
-                <span className="rounded-full bg-[#f1f3f6] px-2.5 py-1">1 上传文件</span>
-                <span className="text-[#919bac]">→</span>
-                <span className="rounded-full bg-[#f1f3f6] px-2.5 py-1">2 勾选范围</span>
-                <span className="text-[#919bac]">→</span>
-                <span className="rounded-full bg-[#f1f3f6] px-2.5 py-1">3 输入问题</span>
-              </div>
-
-              {contextFilenames.length > 0 ? (
-                <div className="mx-auto mt-4 max-w-md rounded-xl bg-[#f7f4ff] px-3 py-2 text-left text-[11px] text-[#5b6478] border border-[#d8cafe]">
-                  <span className="font-semibold text-[#6d28d9]">已选择 {contextFilenames.length} 个文件：</span>
-                  <span className="ml-1">{contextFilenames.slice(0, 2).join("、")}{contextFilenames.length > 2 ? ` 等 ${contextFilenames.length} 个` : ""}</span>
-                </div>
-              ) : (
-                <div className="mx-auto mt-4 max-w-md rounded-xl bg-amber-50 px-3 py-2 text-[11px] text-amber-800 border border-amber-100">
-                  还没有选择分析文件。请先在左侧文件列表勾选一个数据文件。
-                </div>
-              )}
-
-              {/* 🤖 Multi-Agent intro */}
-              <div className="mt-5 rounded-2xl border border-[#e2e6ed] bg-[#f8fafc] p-3 text-left sm:p-4">
-                <p className="text-[11px] font-semibold text-[#1e2330] flex items-center gap-1.5 mb-2">
-                  <span>🤖</span>
-                  多智能体协作系统
-                </p>
-                <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-4 sm:gap-2">
-                  {[
-                    { icon: "📋", name: "规划师", desc: "拆解任务" },
-                    { icon: "🔍", name: "研究员", desc: "搜索数据" },
-                    { icon: "💻", name: "工程师", desc: "生成代码" },
-                    { icon: "✅", name: "审查员", desc: "代码审查" },
-                    { icon: "⚡", name: "执行引擎", desc: "运行分析" },
-                    { icon: "📊", name: "分析师", desc: "提取洞察" },
-                    { icon: "📝", name: "撰写员", desc: "生成报告" },
-                  ].map((agent) => (
-                    <div
-                      key={agent.name}
-                      className="flex flex-col items-center gap-1 rounded-xl border border-[#e2e6ed] bg-white px-1.5 py-2 text-center shadow-sm"
-                    >
-                      <span className="text-base">{agent.icon}</span>
-                      <span className="text-[10px] font-bold text-[#1e2330]">{agent.name}</span>
-                      <span className="text-[9px] text-[#919bac]">{agent.desc}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="mt-4 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
-                {quickPrompts.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    onClick={() => setQuery(prompt)}
-                    className="rounded-2xl border border-[#e2e6ed] bg-white p-3 text-left text-[11px] leading-relaxed text-[#5b6478] shadow-sm hover:border-[#7c3aed]/30 hover:text-[#6d28d9] hover:shadow-md transition-all"
-                  >
-                    <span className="mb-1 flex items-center gap-1 font-semibold text-[#1e2330]">
-                      <Sparkles size={12} className="text-[#7c3aed]" />
-                      分析模板
-                    </span>
-                    {prompt}
-                  </button>
-                ))}
-              </div>
+      {/* Scrollable Canvas */}
+      <div className="flex-1 overflow-y-auto">
+        {!hasMessages ? (
+          <div className="workspace-spotlight mx-auto flex min-h-full max-w-[760px] flex-col items-center justify-center px-6 py-12">
+            <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-zinc-950 via-zinc-900 to-blue-950 text-white shadow-[0_10px_28px_-6px_rgba(37,99,235,0.45)] ring-1 ring-white/20">
+              <Sparkles size={20} />
             </div>
-          </div>
-        )}
+            <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-zinc-200/80 bg-white/90 px-2.5 py-0.5 font-mono text-[10px] text-zinc-500 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              {contextFilenames.length > 0 ? `${contextFilenames.length} 个文件已挂载` : "DuckDB · 1,550,922 行就绪"}
+            </div>
+            <h2 className="text-center text-[25px] font-semibold tracking-[-0.03em] text-zinc-950 sm:text-[30px]">
+              今天想探索什么数据？
+            </h2>
+            <p className="mt-2 max-w-md text-center text-[13.5px] leading-relaxed text-zinc-500">
+              直接用自然语言提问 Olist 数仓，或在左侧挂载本地 CSV / Excel / PDF 自动建表分析
+            </p>
 
-        {messages.map((msg, msgIndex) => {
-          const isEditing = editingId === msg.id;
-          const isUser = msg.role === "user";
-          const isAssistant = msg.role === "assistant";
-          const isError = msg.type === "error";
-          // 能否操作：非加载中、非编辑中、有回调
-          const canEdit = !loading && isUser && onEditMessage != null;
-          const canRegen = !loading && onRegenerate != null && (
-            isUser || (isAssistant && msgIndex > 0 && messages[msgIndex - 1]?.role === "user")
-          );
-          return (
-            <div key={msg.id} className="animate-fade-in-up group/message relative">
-              {/* Message bubble */}
-              <div
-                className={`p-3 rounded-xl text-sm leading-relaxed ${
-                  isUser
-                    ? "bg-[#f7f4ff] text-slate-800 border border-[#d8cafe] sm:ml-12 shadow-sm"
-                    : isError
-                    ? "bg-red-50 text-red-700 border border-red-200 sm:mr-12"
-                    : "bg-white text-slate-700 border border-slate-200 sm:mr-12 shadow-sm"
-                }`}
-              >
-                {isEditing ? (
-                  <div className="space-y-2">
-                    <textarea
-                      value={editDraft}
-                      onChange={(e) => setEditDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                          e.preventDefault();
-                          confirmEdit(msg.id);
-                        }
-                        if (e.key === "Escape") {
-                          e.preventDefault();
-                          cancelEdit();
-                        }
-                      }}
-                      rows={3}
-                      className="w-full resize-y rounded-lg border border-[#d8cafe] bg-white p-2.5 text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#7c3aed]/20"
-                      autoFocus
-                    />
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => confirmEdit(msg.id)}
-                        disabled={!editDraft.trim()}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#7c3aed] px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#6d28d9] disabled:opacity-50 disabled:cursor-not-allowed"
-                      >
-                        保存并重新分析
-                      </button>
-                      <button
-                        type="button"
-                        onClick={cancelEdit}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50"
-                      >
-                        <X size={12} />
-                        取消
-                      </button>
-                      <span className="text-[10px] text-slate-400">Ctrl+Enter 保存 · Esc 取消</span>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <MessageWithCharts msg={msg} />
-                    {isAssistant && <ArtifactChips artifacts={msg.artifacts} />}
-                    {msg.edited && (
-                      <span className="mt-1.5 inline-block text-[10px] text-slate-400 italic">
-                        已编辑
-                      </span>
-                    )}
-                  </>
-                )}
-              </div>
-
-              {/* Action buttons — hover to reveal */}
-              {!isEditing && (canEdit || canRegen) && (
-                <div
-                  className={`mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover/message:opacity-100 ${
-                    isUser ? "justify-start sm:ml-12" : "justify-end sm:mr-12"
-                  }`}
+            {/* 2x2 Color-Coded Starter Grid */}
+            <div className="mt-8 grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
+              {STARTER_CARDS.map(({ Icon, badge, title, prompt }) => (
+                <button
+                  key={title}
+                  type="button"
+                  onClick={() => onSendMessage(prompt, currentOptions())}
+                  className="group relative flex items-start gap-3.5 rounded-2xl border border-zinc-200/85 bg-white p-4 text-left shadow-[0_1px_3px_rgba(15,23,42,0.03)] transition-all hover:-translate-y-[1px] hover:border-blue-200 hover:shadow-[0_10px_28px_-14px_rgba(37,99,235,0.2)]"
                 >
-                  {canEdit && (
-                    <button
-                      type="button"
-                      onClick={() => startEdit(msg)}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600"
-                      title="编辑消息"
-                    >
-                      <Pencil size={12} />
-                      编辑
-                    </button>
-                  )}
-                  {canRegen && (
-                    <button
-                      type="button"
-                      onClick={() => handleRegenerate(msg.id)}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600"
-                      title="重新生成"
-                    >
-                      <RotateCcw size={12} />
-                      重新生成
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
-
-        <div ref={chatEndRef} />
-      </div>
-
-      {/* 🤖 Multi-Agent ReAct Timeline — 多智能体协作过程 */}
-      {(reactThoughts && reactThoughts.length > 0) && (
-        <div className="border-t border-[#d8cafe] bg-[#f7f4ff]">
-          <button
-            onClick={onToggleReactTrace}
-            className="w-full flex items-center justify-between px-4 py-2 text-xs text-[#6d28d9] hover:text-[#7c3aed] hover:bg-[#ede9fe]/40 transition-colors"
-          >
-            <span className="flex items-center gap-1.5">
-              <Sparkles size={12} />
-              🤖 多智能体协作过程
-              {techDetails?.reactTrace && techDetails.reactTrace.length > 0 && (
-                <span className="rounded-full bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#6d28d9] border border-[#d8cafe]">
-                  {techDetails.reactTrace.length} 轮
-                </span>
-              )}
-            </span>
-            <svg
-              className={`w-3 h-3 transition-transform ${showReactTrace ? "rotate-180" : ""}`}
-              fill="none" viewBox="0 0 24 24" stroke="currentColor"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-            </svg>
-          </button>
-
-          {showReactTrace && (
-            <div className="max-h-[420px] overflow-y-auto border-t border-[#d8cafe]/50">
-              <div className="px-4 py-3">
-                <MultiAgentTimeline
-                  trace={techDetails?.reactTrace || []}
-                  thoughts={reactThoughts}
-                  executionTime={techDetails?.executionTime}
-                />
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Technical Details — collapsible panel (hidden by default) */}
-      {(techDetails?.analysis || techDetails?.code || techDetails?.stdout || techDetails?.stderr) && (
-        <div className="border-t border-[#e2e6ed] bg-white">
-          <button
-            onClick={onToggleTechDetails}
-            className="w-full flex items-center justify-between px-4 py-2 text-xs text-slate-400 hover:text-[#7c3aed] hover:bg-[#ede9fe]/20 transition-colors"
-          >
-            <span className="flex items-center gap-1.5">
-              <Code2 size={12} />
-              技术详情
-            </span>
-            <svg
-              className={`w-3 h-3 transition-transform ${showTechDetails ? "rotate-180" : ""}`}
-              fill="none" viewBox="0 0 24 24" stroke="currentColor"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-            </svg>
-          </button>
-
-          {showTechDetails && (
-            <div className="max-h-[300px] overflow-y-auto border-t border-[#eef0f4]">
-              {/* Analysis text */}
-              {techDetails?.analysis && (
-                <div className="px-4 py-3 border-b border-[#eef0f4]">
-                  <h4 className="text-[10px] uppercase tracking-wider font-semibold text-[#919bac] mb-2">分析过程</h4>
-                  <pre className="text-[11px] text-slate-600 whitespace-pre-wrap leading-relaxed font-mono">{techDetails.analysis}</pre>
-                </div>
-              )}
-
-              {/* Generated code */}
-              {techDetails?.code && (
-                <div className="px-4 py-3 border-b border-[#eef0f4]">
-                  <div className="flex items-center justify-between mb-2">
-                    <h4 className="text-[10px] uppercase tracking-wider font-semibold text-[#919bac]">生成代码</h4>
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={handleCopyCode}
-                        className="p-1 text-slate-400 hover:text-slate-600 rounded transition-colors"
-                        title="复制代码"
-                      >
-                        {copied ? <Check size={11} /> : <Copy size={11} />}
-                      </button>
-                      <button
-                        onClick={handleRunEditedCode}
-                        disabled={loading}
-                        className="flex items-center gap-1 px-2 py-1 bg-[#7c3aed] hover:bg-[#6d28d9] disabled:opacity-50 text-white text-[10px] font-medium rounded-lg transition-colors"
-                      >
-                        <Play size={10} />
-                        运行
-                      </button>
+                  <span className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ring-1 ${badge}`}>
+                    <Icon size={15} />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[13px] font-semibold text-zinc-900">{title}</p>
+                      <ArrowUpRight size={13} className="shrink-0 text-zinc-300 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-blue-600" />
                     </div>
+                    <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">{prompt}</p>
                   </div>
-                  <textarea
-                    value={editedCode}
-                    onChange={(e) => setEditedCode(e.target.value)}
-                    className="code-editor w-full min-h-[80px] max-h-[200px] p-2.5 bg-slate-900 text-slate-100 border border-slate-700 rounded-lg resize-y text-[11px] leading-relaxed"
-                    spellCheck={false}
-                  />
-                </div>
-              )}
-
-              {/* stdout/stderr */}
-              {techDetails?.stdout && (
-                <div className="px-4 py-3 border-b border-[#eef0f4]">
-                  <h4 className="text-[10px] uppercase tracking-wider font-semibold text-[#919bac] mb-2">执行输出</h4>
-                  <pre className="text-[11px] text-slate-600 whitespace-pre-wrap leading-relaxed font-mono bg-slate-50 rounded-lg p-2.5">{techDetails.stdout}</pre>
-                </div>
-              )}
-              {techDetails?.stderr && (
-                <div className="px-4 py-3">
-                  <h4 className="text-[10px] uppercase tracking-wider font-semibold text-red-400 mb-2">错误输出</h4>
-                  <pre className="text-[11px] text-red-600 whitespace-pre-wrap leading-relaxed font-mono bg-red-50 rounded-lg p-2.5">{techDetails.stderr}</pre>
-                </div>
-              )}
+                </button>
+              ))}
             </div>
-          )}
-        </div>
-      )}
-      {/* Chat Input Base - Gemini-style pill */}
-      <div className="border-t border-[#e2e6ed] bg-white px-3 py-2.5 shadow-[0_-1px_3px_rgba(0,0,0,0.03)] sm:px-4 sm:py-3">
-        {contextFilenames.length > 0 ? (
-          <div className="mb-2 flex flex-wrap items-center gap-1.5" role="status" aria-live="polite">
-            <span className="text-[10px] font-semibold text-slate-400">本次任务文件</span>
-            {contextFilenames.slice(0, 4).map((filename) => (
-              <span key={filename} className="max-w-[160px] truncate rounded-full bg-[#ede9fe] px-2 py-0.5 text-[10px] text-[#7c3aed]" title={filename}>
-                {filename}
-              </span>
-            ))}
-            {contextFilenames.length > 4 && (
-              <span className="text-[10px] text-slate-400">+{contextFilenames.length - 4}</span>
-            )}
           </div>
         ) : (
-          <div className="mb-2 text-[10px] text-amber-700" role="status" aria-live="polite">未选择任务文件：本次请求将不附带数据上下文</div>
+          <div className="mx-auto max-w-[780px] space-y-8 px-5 pb-10 pt-8 sm:px-8">
+            {messages.map((msg, idx) => {
+              const isUser = msg.role === "user";
+              const isLast = idx === messages.length - 1;
+              if (isUser) {
+                return (
+                  <div key={msg.id} className="flex justify-end animate-fade-in-up">
+                    <div className="max-w-[82%] rounded-2xl bg-gradient-to-br from-zinc-900 to-zinc-800 px-4 py-2.5 text-[14px] leading-relaxed text-white shadow-[0_4px_14px_-6px_rgba(15,23,42,0.45)]">
+                      {msg.content}
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <article key={msg.id} className="group animate-fade-in-up">
+                  <StepperSummary
+                    msg={msg}
+                    isLive={loading && isLast}
+                    liveText={streamingStatus}
+                    fallbackTrace={techDetails}
+                    executionTime={msg.techDetails?.executionTime ?? (isLast ? techDetails?.executionTime : undefined)}
+                    totalTokens={msg.techDetails?.totalTokens ?? (isLast ? techDetails?.totalTokens : undefined)}
+                  />
+
+                  {/* Subtle semantic tags */}
+                  {msg.ragHits && msg.ragHits.length > 0 && (
+                    <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10.5px] text-zinc-400">引用指标:</span>
+                      {msg.ragHits.map((h) => (
+                        <span
+                          key={h.name}
+                          className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600"
+                        >
+                          {h.name}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {msg.type === "error" ? (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13.5px] text-rose-700">
+                      {msg.content}
+                    </div>
+                  ) : (
+                    <MarkdownText text={msg.content} />
+                  )}
+
+                  {/* HITL Clarification */}
+                  {msg.interrupt && msg.threadId && onResumeInterrupt && (
+                    <ClarifyPanel
+                      interrupt={msg.interrupt}
+                      threadId={msg.threadId}
+                      disabled={loading}
+                      onSelect={(tid, ans, orig) => onResumeInterrupt(tid, ans, orig, currentOptions())}
+                    />
+                  )}
+
+                  {/* Unified Hex-style Tabbed Artifact Card */}
+                  <ArtifactCard msg={msg} loading={loading} onRunCode={onRunCode} />
+
+                  {/* Generated Downloadable Artifacts */}
+                  {msg.artifacts && msg.artifacts.length > 0 && (
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {msg.artifacts.map((a: OmniArtifactRef) => (
+                        <button
+                          key={a.filename}
+                          type="button"
+                          onClick={() => void downloadArtifact(a.filename).catch(() => alert("下载失败"))}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11.5px] text-zinc-700 hover:border-zinc-300 hover:bg-zinc-100"
+                        >
+                          <Download size={11.5} className="text-zinc-400" />
+                          <span>{a.filename}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Perplexity-style Follow-up List */}
+                  {msg.followUpQuestions && msg.followUpQuestions.length > 0 && (
+                    <div className="mt-5 border-t border-zinc-100 pt-3">
+                      <p className="mb-1.5 text-[11px] font-medium text-zinc-400">继续追问</p>
+                      <div className="divide-y divide-zinc-100">
+                        {msg.followUpQuestions.map((fq) => (
+                          <button
+                            key={fq}
+                            type="button"
+                            disabled={loading}
+                            onClick={() => onSendMessage(fq, currentOptions())}
+                            className="flex w-full items-center justify-between gap-2 py-2 text-left text-[13px] text-zinc-600 transition-colors hover:text-zinc-950 disabled:opacity-50"
+                          >
+                            <span>{fq}</span>
+                            <ArrowUpRight size={13} className="shrink-0 text-zinc-300" />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Subtle Hover Actions */}
+                  {!loading && onRegenerate && (
+                    <div className="mt-2 flex items-center gap-2 opacity-0 transition-opacity group-hover:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => onRegenerate(msg.id, currentOptions())}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                      >
+                        <RotateCcw size={11} /> 重新生成
+                      </button>
+                      {msg.techDetails?.code && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
+                          <Code2 size={11} /> sandbox: {msg.sandboxMode || "subprocess"}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+            <div ref={bottomRef} />
+          </div>
         )}
-        <form onSubmit={handleSubmit}>
-          <div
-            className={
-              "flex items-center gap-1.5 px-3 py-2.5 rounded-2xl border border-slate-300/60 bg-zinc-50 shadow-sm transition-all duration-200 sm:rounded-full sm:px-5" +
-              (loading ? " opacity-70" : " focus-within:border-[#7c3aed]/40 focus-within:shadow-[0_0_0_3px_rgba(124,58,237,0.08)] focus-within:bg-white")
+      </div>
+
+      {/* Floating Soft-Shadow Composer (Claude / Julius inspired) */}
+      <div className="shrink-0 bg-gradient-to-t from-white via-white to-white/0 px-4 pb-5 pt-2 sm:px-8">
+        <form
+          onSubmit={submit}
+          className="mx-auto max-w-[780px] rounded-2xl border border-zinc-200/95 bg-white px-4 pb-2.5 pt-3 shadow-[0_10px_36px_-10px_rgba(15,23,42,0.1)] transition-all focus-within:border-blue-500/45 focus-within:ring-4 focus-within:ring-blue-500/[0.08]"
+        >
+          {/* Attached Context Pills */}
+          {contextFilenames.length > 0 && (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5">
+              {contextFilenames.slice(0, 4).map((fn) => (
+                <span
+                  key={fn}
+                  className="inline-flex max-w-[180px] items-center gap-1 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[11px] text-zinc-600"
+                >
+                  <FileSpreadsheet size={10.5} className="shrink-0 text-zinc-400" />
+                  <span className="truncate">{fn}</span>
+                </span>
+              ))}
+              {contextFilenames.length > 4 && (
+                <span className="text-[11px] text-zinc-400">+{contextFilenames.length - 4}</span>
+              )}
+            </div>
+          )}
+
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={query}
+            disabled={loading}
+            placeholder={
+              contextFilenames.length > 0 && workspaceMode !== "warehouse"
+                ? "向已挂载的文件提问，例如：按月趋势分析并绘制图表..."
+                : "输入分析问题，Enter 发送，Shift+Enter 换行..."
             }
-          >
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="输入您的数据处理需求..."
-              aria-label="输入数据处理需求"
-              className="flex-1 min-w-0 bg-transparent text-sm text-[#1e2330] placeholder:text-[#5b6478] outline-none border-none"
-              disabled={loading}
-            />
+            onChange={(e) => {
+              setQuery(e.target.value);
+              e.target.style.height = "auto";
+              e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`;
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+            className="w-full resize-none bg-transparent text-[14px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 outline-none"
+          />
+
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
+              <button
+                type="button"
+                onClick={() => setAllowWebSearch((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 transition-colors ${
+                  allowWebSearch
+                    ? "border-zinc-900 bg-zinc-900 text-white"
+                    : "border-zinc-200 bg-white text-zinc-500 hover:bg-zinc-50 hover:text-zinc-800"
+                }`}
+              >
+                <Globe size={11} /> 联网
+              </button>
+              <select
+                value={workspaceMode}
+                onChange={(e) => setWorkspaceMode(e.target.value as WorkspaceRouteMode)}
+                className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] text-zinc-600 outline-none hover:bg-zinc-50 sm:hidden"
+              >
+                {MODES.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={selectedMode}
+                onChange={(e) => setSelectedMode(e.target.value as OmniMode)}
+                className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] text-zinc-600 outline-none hover:bg-zinc-50"
+              >
+                <option value="analysis">只读分析</option>
+                <option value="transform">清洗导出</option>
+              </select>
+              <select
+                value={outputType}
+                onChange={(e) => setOutputType(e.target.value as OmniOutputType)}
+                className="hidden rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] text-zinc-600 outline-none hover:bg-zinc-50 sm:block"
+              >
+                <option value="auto">自动输出</option>
+                <option value="report">报告</option>
+                <option value="chart">图表</option>
+                <option value="table">表格</option>
+              </select>
+              <span className="hidden items-center gap-1 pl-1 font-mono text-[10px] text-zinc-400 md:inline-flex">
+                <Database size={10} /> {contextFilenames.length ? `${contextFilenames.length} 文件` : "Olist DuckDB"}
+              </span>
+            </div>
 
             {loading ? (
               <button
                 type="button"
                 onClick={onCancel}
-                className="shrink-0 flex items-center gap-1.5 px-4 py-1.5 bg-red-50 text-red-600 text-xs font-medium rounded-full hover:bg-red-100 transition-colors border border-red-200"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-zinc-900 text-white transition-colors hover:bg-zinc-700"
+                title="停止生成"
               >
-                <StopCircle size={14} />
-                取消
+                <Square size={11} fill="currentColor" />
               </button>
             ) : (
-              <>
-                <select
-                  value={outputType}
-                  onChange={(e) => setOutputType(e.target.value as OmniOutputType)}
-                  className="hidden sm:block shrink-0 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-1 text-xs text-slate-500 outline-none hover:bg-slate-50 focus:border-[#7c3aed]/40"
-                  title="输出目标"
-                  aria-label="选择输出目标"
-                >
-                  <option value="auto">自动输出</option>
-                  <option value="report">报告</option>
-                  <option value="chart">图表</option>
-                  <option value="table">表格</option>
-                  <option value="file">文件</option>
-                </select>
-                <div className="relative shrink-0" ref={menuRef}>
-                  <button
-                    type="button"
-                    onClick={() => setMenuOpen(!menuOpen)}
-                    aria-haspopup="menu"
-                    aria-expanded={menuOpen}
-                    aria-label="选择任务模式"
-                    className={
-                      "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-all border" +
-                      (selectedMode === 'analysis'
-                        ? " bg-blue-50 text-blue-700 border-blue-200"
-                        : selectedMode === 'transform'
-                        ? " bg-emerald-50 text-emerald-700 border-emerald-200"
-                        : " bg-slate-100 text-slate-500 border-transparent")
-                    }
-                  >
-                    {selectedMode === 'analysis' ? '📊' : selectedMode === 'transform' ? '🛠️' : '⚙️'}
-                    <span className="hidden sm:inline ml-0.5">
-                      {selectedMode === 'analysis' ? '智能数据分析' : selectedMode === 'transform' ? '智能数据编辑' : '任务模式'}
-                    </span>
-                    <svg className={"w-3.5 h-3.5 transition-transform" + (menuOpen ? " rotate-180" : "")} fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-                    </svg>
-                  </button>
-
-                  {menuOpen && (
-                    <div role="menu" className="absolute bottom-full right-0 mb-1.5 w-72 bg-white rounded-2xl shadow-xl border border-slate-200 py-2 z-50 animate-fade-in-up">
-                      <div className="px-4 py-1.5 text-[10px] text-slate-400 font-semibold">选择任务模式</div>
-
-                      <button
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={selectedMode === 'analysis'}
-                        onClick={() => { setSelectedMode('analysis'); setMenuOpen(false); }}
-                        className={"w-full flex items-start gap-3 px-4 py-2.5 text-left transition-colors" + (selectedMode === 'analysis' ? " bg-blue-50/60" : " hover:bg-slate-50")}
-                      >
-                        <span className="text-base mt-0.5">📊</span>
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="text-sm font-semibold text-slate-800">智能数据分析</span>
-                            {selectedMode === 'analysis' && <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-700 font-medium">当前</span>}
-                          </div>
-                          <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">探索性数据分析、假设检验、回归分析、生成统计图表（只读/洞察模式）</p>
-                        </div>
-                      </button>
-
-                      <div className="mx-4 my-1 h-px bg-slate-100" />
-
-                      <button
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={selectedMode === 'transform'}
-                        onClick={() => { setSelectedMode('transform'); setMenuOpen(false); }}
-                        className={"w-full flex items-start gap-3 px-4 py-2.5 text-left transition-colors" + (selectedMode === 'transform' ? " bg-emerald-50/60" : " hover:bg-slate-50")}
-                      >
-                        <span className="text-base mt-0.5">🛠️</span>
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="text-sm font-semibold text-slate-800">智能数据编辑</span>
-                            {selectedMode === 'transform' && <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-medium">当前</span>}
-                          </div>
-                          <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">清洗缺失值、异常值处理、新增特征列、行列过滤、修改表格内容（写回/修改模式）</p>
-                        </div>
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={!query.trim()}
-                  aria-label="提交分析需求"
-                  title="提交分析需求"
-                  className={
-                    "shrink-0 w-8 h-8 rounded-full flex items-center justify-center transition-all duration-200" +
-                    (query.trim()
-                      ? " bg-[#7c3aed] text-white shadow-sm hover:shadow-md hover:bg-[#6d28d9] active:scale-95"
-                      : " bg-slate-200 text-slate-400 cursor-not-allowed")
-                  }
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <line x1="22" y1="2" x2="11" y2="13" />
-                    <polygon points="22 2 15 22 11 13 2 9 22 2" />
-                  </svg>
-                </button>
-              </>
+              <button
+                type="submit"
+                disabled={!query.trim()}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-zinc-950 text-white transition-colors hover:bg-zinc-800 disabled:bg-zinc-200 disabled:text-zinc-400"
+                title="发送"
+              >
+                <ArrowUp size={15} strokeWidth={2.2} />
+              </button>
             )}
           </div>
         </form>
+        <p className="mt-2 text-center text-[10.5px] text-zinc-400">
+          SQL 均经 SQLGlot AST 只读校验 · 分析结果仅供参考
+        </p>
       </div>
-
-      {/* 🎉 彩蛋系统组件 */}
-      <AchievementPopup
-        achievement={achievementPopup}
-        onClose={() => setAchievementPopup(null)}
-      />
-
-      {secretResponse && (
-        <SecretResponse
-          effect={secretResponse.effect}
-          message={secretResponse.message}
-          emoji={secretResponse.emoji}
-          onComplete={() => setSecretResponse(null)}
-        />
-      )}
-
     </div>
   );
 }
