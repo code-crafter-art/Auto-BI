@@ -25,16 +25,10 @@ next-env.d.ts
 
 # ──────────── Databases / Vector stores ────────────
 *.db
-*.db-wal
-*.db-shm
-*.duckdb
-*.duckdb.wal
-*.duckdb.tmp
 *.sqlite
 *.sqlite3
 chroma_data/
 backend/chroma_data/
-backend/data/
 mysql_data/
 
 # ──────────── Logs / Runtime outputs ────────────
@@ -62,6 +56,7 @@ backend/uploaded/
 !frontend/public/**/*.jpg
 !frontend/src/**/*.png
 !frontend/src/**/*.jpg
+!docs/**/*.png
 
 # ──────────── Local assistant / backup files ────────────
 .claude/
