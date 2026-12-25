@@ -50,24 +50,63 @@
 ## 一张图看懂它怎么思考
 
 ```mermaid
-flowchart LR
-    U["你的一句提问"] -->|"零上传预览"| L["浏览器本地 · 原生 PDF · DuckDB-WASM"]
-    U -->|"JWT + SSE"| R["意图路由 Router"]
-    R -->|"太模糊"| C["⏸ HITL 暂停等你选"]
-    C --> R
-    R -->|"查数仓"| RAG["YAML 语义层 + Hybrid RAG"]
-    RAG --> SQL["生成只读 SQL"]
-    SQL --> G["🛡 SQLGlot AST 护栏"]
-    G --> DB["⚡ DuckDB (155 万行)"]
-    DB --> V{"结果自检"}
-    V -->|"0 行 / 全 NULL"| SQL
-    V -->|"靠谱"| SYN["确定性图表 + 真流式报告"]
-    R -->|"深度归因"| FAN["Send 并行扇出"]
-    FAN --> W["多路 SQL Worker"]
-    W --> SYN
-    R -->|"析文件"| FA["Tool Calling Agent\n(会话 DuckDB + 云端沙箱)"]
-    FA --> SYN
-    SYN --> TR["SQLite Trace 瀑布图\n/ 可选 Langfuse"]
+flowchart TD
+    User(["用户提问 / 上传文件"])
+
+    subgraph Local ["浏览器本地（零上传）"]
+        Preview["CSV · GBK · Excel · 原生 PDF · 可选 DuckDB-WASM"]
+    end
+
+    subgraph Runtime ["LangGraph 1.0+ 统一运行时"]
+        Router{"意图路由 Router"}
+        Clarify["HITL 断点澄清<br/>等待用户点选"]
+        RAG["YAML 语义层<br/>Hybrid RAG + Schema 剪枝"]
+        Text2SQL["Text2SQL<br/>Pydantic 结构化输出"]
+        Guard["SQLGlot AST 护栏<br/>只读校验 + LIMIT 收紧"]
+        DuckDB[("DuckDB 数仓<br/>155 万行 OLAP")]
+        Verifier{"结果自检<br/>0 行 / 全 NULL?"}
+        FanOut["Send 并行扇出<br/>2-4 路 SQL Worker"]
+        FileAgent["Tool Calling Agent<br/>会话 DuckDB + 云端加固沙箱"]
+    end
+
+    subgraph Output ["交付与可观测"]
+        Synth["确定性图表绑定<br/>+ 真流式 Markdown 报告"]
+        Trace["SQLite Trace 瀑布图<br/>可选对接 Langfuse"]
+    end
+
+    User -. "本地直读" .-> Preview
+    User -->|"JWT + SSE"| Router
+
+    Router -->|"极度模糊"| Clarify
+    Clarify -->|"补充后恢复"| Router
+    Router -->|"查数仓"| RAG
+    RAG --> Text2SQL --> Guard --> DuckDB --> Verifier
+    Verifier -. "重写 1 次" .-> Text2SQL
+    Verifier -->|"通过"| Synth
+
+    Router -->|"深度归因"| FanOut --> Synth
+    Router -->|"析文件"| FileAgent --> Synth
+    Synth --> Trace
+
+    classDef entry fill:#0f172a,stroke:#0f172a,color:#ffffff,font-weight:bold;
+    classDef router fill:#eff6ff,stroke:#2563eb,color:#1e3a8a,font-weight:bold;
+    classDef safe fill:#ecfdf5,stroke:#059669,color:#065f46;
+    classDef warn fill:#fffbeb,stroke:#d97706,color:#92400e;
+    classDef parallel fill:#eef2ff,stroke:#4f46e5,color:#312e81;
+    classDef local fill:#f8fafc,stroke:#94a3b8,color:#334155;
+    classDef out fill:#f0f9ff,stroke:#0284c7,color:#0c4a6e,font-weight:bold;
+
+    class User entry;
+    class Router router;
+    class Guard,DuckDB,RAG safe;
+    class Clarify,Verifier warn;
+    class FanOut,FileAgent parallel;
+    class Preview,Trace local;
+    class Synth out;
+
+    style Local fill:#f8fafc,stroke:#e2e8f0,stroke-dasharray:4 4,color:#475569;
+    style Runtime fill:#ffffff,stroke:#cbd5e1,color:#0f172a;
+    style Output fill:#f0f9ff,stroke:#bae6fd,color:#0369a1;
 ```
 
 ---
