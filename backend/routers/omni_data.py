@@ -21,6 +21,7 @@ import logging
 import re
 import time
 import hashlib
+import asyncio
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
@@ -50,6 +51,8 @@ from services.web_file_searcher import get_web_file_searcher
 from agents.llm_setup import get_llm
 from services.rag_service import rag_service
 from agents.multi_agent import MultiAgentWorkflow, MultiAgentWorkflowLite
+from agents.workspace_react import WorkspaceReActAgent
+from agents.multi_agent_react import MultiAgentReAct
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/omni", tags=["OmniData"])
@@ -1087,8 +1090,10 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id
                 elif "excel" in query_lower or "表格" in req.query:
                     target_type = "excel"
 
-                # 搜索文件
-                search_files = searcher.search_files(req.query, file_type=target_type, max_results=5)
+                # ── 异步包装：避免同步 Playwright 阻塞事件循环 ──
+                search_files = await asyncio.to_thread(
+                    searcher.search_files, req.query, file_type=target_type, max_results=5
+                )
 
                 if search_files:
                     yield _sse_message({
@@ -1097,9 +1102,11 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id
                         "message": f"✅ 找到 {len(search_files)} 个相关文件，正在下载最相关的..."
                     })
 
-                    # 下载第一个文件
+                    # 下载第一个文件（同样异步包装）
                     first_file = search_files[0]
-                    downloaded_name = searcher.download_file(first_file['url'], upload_dir)
+                    downloaded_name = await asyncio.to_thread(
+                        searcher.download_file, first_file['url'], upload_dir
+                    )
 
                     if downloaded_name:
                         selected_files.append(downloaded_name)
@@ -1119,7 +1126,7 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id
                     yield _sse_message({
                         "type": "status",
                         "stage": "understand",
-                        "message": "未找到可直接下载的文件，将基于搜索结果进行分析..."
+                        "message": "未找到可直接下载的文件，将基于现有数据进行分析..."
                     })
             except Exception as e:
                 logger.warning(f"  [Omni] 线上搜索失败: {e}")
@@ -1165,36 +1172,46 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id
                 })
                 status_queue.append(msg)
 
-            # 执行多智能体工作流
-            workflow = MultiAgentWorkflow(
+            # 执行多智能体 ReAct 工作流
+            react_status_queue = []
+
+            def react_ma_callback(status):
+                stage = status.get("stage", "")
+                message = status.get("message", "")
+                if stage == "react_thought":
+                    msg = _sse_message({"type": "react_thought", "thought": message})
+                else:
+                    msg = _sse_message({"type": "status", "stage": stage, "message": message})
+                react_status_queue.append(msg)
+
+            ma_react = MultiAgentReAct(
                 user_id=user_id,
                 upload_dir=upload_dir,
                 generated_dir=GENERATED_DIR,
-                status_callback=status_callback
+                status_callback=react_ma_callback,
             )
 
-            # 启动工作流（使用 asyncio.create_task 让它在后台运行）
-            workflow_task = asyncio.create_task(workflow.run(
+            ma_task = asyncio.create_task(ma_react.run(
                 query=req.query,
                 selected_files=selected_files,
                 file_block=file_block,
                 mode=mode,
-                output_type=output_type
+                output_type=output_type,
             ))
 
-            # 定期检查状态队列并输出
-            while not workflow_task.done():
-                # 输出所有积累的状态消息
-                while status_queue:
-                    yield status_queue.pop(0)
+            while not ma_task.done():
+                while react_status_queue:
+                    yield react_status_queue.pop(0)
                 await asyncio.sleep(0.1)
 
-            # 输出剩余的状态消息
-            while status_queue:
-                yield status_queue.pop(0)
+            while react_status_queue:
+                yield react_status_queue.pop(0)
 
-            # 获取最终结果
-            result = workflow_task.result()
+            result = ma_task.result()
+
+            # 推送完整 ReAct 轨迹
+            if result.get("react_trace"):
+                yield _sse_message({"type": "react_trace", "trace": result["react_trace"]})
 
             # 返回最终报告
             yield _sse_message({
@@ -1270,12 +1287,8 @@ async def analyze_stream_generator(req: AnalyzeRequest, user_id: int, session_id
             "table": "必须保存 1 个结果 CSV 到 GENERATED_DIR，并说明字段含义。",
             "file": "必须生成可下载文件（CSV/PNG/JSON/Markdown 均可，按任务选择）。",
         }[output_type]
-        try:
-            rag_results = rag_service.query_with_expansion(req.query, n_results=4)
-            rag_context = rag_service.format_results(rag_results, title="【可参考的业务指标/分析方法知识库】")
-        except Exception as rag_exc:
-            logger.warning(f"OmniData RAG 检索失败（非致命）: {rag_exc}")
-            rag_context = ""
+        # RAG 已禁用：避免每次请求都调用 embeddings API（知识库未配置时始终 404）
+        rag_context = ""
 
         requires_code = mode == "transform" or output_type in {"chart", "table", "file"}
         if output_type == "auto" and mode == "analysis":
@@ -1494,12 +1507,71 @@ for i, tbl in enumerate(doc['tables']):
         # 代码生成阶段的自然语言初稿只用于技术详情和最终报告参考，不直接展示到对话正文，避免和最终报告重复。
         yield _sse_message({"type": "stage", "stage": "understand", "draft_content": display_content, "executable_code": code_to_execute})
 
-        # ── Stage 2: Execute ──
+        # ── Stage 2: ReAct Execute ──
         if requires_code:
-            yield _sse_message({"type": "status", "stage": "execute", "message": "⚡ 正在执行分析代码..."})
+            yield _sse_message({"type": "status", "stage": "execute", "message": "🧠 ReAct Agent 正在分析执行..."})
 
             if code_to_execute:
-                exec_result = execute_code(code_to_execute, user_id=user_id)
+                # ====== Workspace ReAct Agent ======
+                # 让 LLM 在循环中看到执行结果并动态决策
+                react_status_queue = []
+
+                def react_status_callback(status):
+                    stage = status.get("stage", "")
+                    message = status.get("message", "")
+                    if stage == "react_thought":
+                        # ReAct 思考过程，用专用事件类型推送
+                        msg = _sse_message({
+                            "type": "react_thought",
+                            "thought": message,
+                        })
+                    else:
+                        msg = _sse_message({
+                            "type": "status",
+                            "stage": stage,
+                            "message": message,
+                        })
+                    react_status_queue.append(msg)
+
+                react_agent = WorkspaceReActAgent(
+                    user_id=user_id,
+                    upload_dir=upload_dir,
+                    generated_dir=get_user_generated_dir(user_id),
+                    status_callback=react_status_callback,
+                )
+
+                agent_result = await react_agent.run(
+                    query=req.query,
+                    selected_files=selected_files,
+                    file_block=file_block,
+                    schema_block=schema_block,
+                    rag_context=rag_context,
+                    mode=mode,
+                    output_type=output_type,
+                    memory_block=memory_block,
+                    initial_code=code_to_execute,
+                )
+
+                # 输出 ReAct Agent 的状态消息
+                while react_status_queue:
+                    yield react_status_queue.pop(0)
+
+                # 转换结果格式（plots 为 base64 图片数据，由 agent 从 code_sandbox 传递）
+                code_to_execute = agent_result["code"]
+                exec_result = {
+                    "success": agent_result["success"],
+                    "stdout": agent_result["stdout"],
+                    "stderr": agent_result["stderr"],
+                    "plots": agent_result.get("plots", []),
+                    "generated_files": agent_result["generated_files"],
+                }
+
+                # 推送完整 ReAct 轨迹给前端（可视化面板用）
+                if agent_result.get("react_trace"):
+                    yield _sse_message({
+                        "type": "react_trace",
+                        "trace": agent_result["react_trace"],
+                    })
             else:
                 exec_result = {"success": False, "stdout": "", "stderr": "模型没有生成可执行 Python 代码", "plots": [], "generated_files": []}
         else:

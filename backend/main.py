@@ -84,6 +84,7 @@ class AnalysisResponse(BaseModel):
     insights: str = ""
     session_id: Optional[str] = None
     timestamp: str = Field(default_factory=lambda: datetime.now().isoformat())
+    react_trace: Optional[list] = None
 
 
 class HealthStatus(BaseModel):
@@ -193,6 +194,7 @@ def _build_graph_state(request: AnalysisRequest, history_override: Optional[list
         "retry_count": 0,
         "history": history_dicts,
         "chart_preferences": request.chart_preferences,
+        "react_trace": None,
     }
 
 
@@ -230,6 +232,7 @@ def _final_state_to_response(state: dict) -> dict:
         },
         "charts": [c.dict() for c in charts],
         "insights": state.get("insights", "暂无分析摘要"),
+        "react_trace": state.get("react_trace"),
     }
 
 
@@ -264,12 +267,15 @@ async def analyze(
         result = _final_state_to_response(final_state)
         append_assistant_message(chat_db, session, result)
 
-        # 宠物系统：分析完成后给宠物加经验
-        pet_result = pet_service.on_analysis_complete(chat_db, current_user.id, success=result["success"])
-        if pet_result.get("success", False):
-            result["pet_message"] = pet_result.get("message", "")
-            if "special_event" in pet_result:
-                result["pet_special_event"] = pet_result["special_event"]
+        # 宠物系统：分析完成后给宠物加经验（非阻塞）
+        try:
+            pet_result = pet_service.on_analysis_complete(chat_db, current_user.id, success=result["success"])
+            if pet_result.get("success", False):
+                result["pet_message"] = pet_result.get("message", "")
+                if "special_event" in pet_result:
+                    result["pet_special_event"] = pet_result["special_event"]
+        except Exception as pet_err:
+            logger.warning(f"⚠️ 宠物系统调用失败（非致命）: {pet_err}")
 
         return AnalysisResponse(**result, session_id=session.id)
 

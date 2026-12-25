@@ -12,7 +12,7 @@ import GeneratedResultsPanel from '@/components/omni/GeneratedResultsPanel';
 import HistoryDialog from '@/components/chat/HistoryDialog';
 import { useAuth } from '@/lib/contexts/AuthContext';
 import { getChatSession, omniExecuteCode, omniListFiles, omniListGenerated, omniPreviewFile } from '@/lib/api/client';
-import type { ChatImageRef, ChatMessage, GenFile, OmniArtifactRef, OmniFile, OmniTaskOptions, PreviewData, StageId, StageStatus, TechDetails } from '@/components/omni/types';
+import type { ChatImageRef, OmniChatMessage, GenFile, OmniArtifactRef, OmniFile, OmniTaskOptions, PreviewData, StageId, StageStatus, TechDetails } from '@/components/omni/types';
 import type { ChatHistoryMessage } from '@/lib/api/types';
 
 type StageStatusMap = Record<StageId, StageStatus>;
@@ -86,7 +86,7 @@ function toArtifacts(files?: string[] | GenFile[]): OmniArtifactRef[] {
   });
 }
 
-function historyMessageToWorkspaceMessage(message: ChatHistoryMessage): ChatMessage {
+function historyMessageToWorkspaceMessage(message: ChatHistoryMessage): OmniChatMessage {
   const artifacts = toArtifacts(
     Array.from(new Set((message.content || '').match(/[\w.()\-一-鿿 ]+\.(?:csv|xlsx?|json|md|txt|png|jpe?g|webp)/gi) || [])),
   );
@@ -119,7 +119,10 @@ export default function OmniPage() {
   const [executableCode, setExecutableCode] = useState('');
   const [techDetails, setTechDetails] = useState<TechDetails>({});
   const [showTechDetails, setShowTechDetails] = useState(false);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [reactThoughts, setReactThoughts] = useState<string[]>([]);
+  const [reactTrace, setReactTrace] = useState<import('@/components/omni/types').ReActTraceStep[]>([]);
+  const [showReactTrace, setShowReactTrace] = useState(false);
+  const [messages, setMessages] = useState<OmniChatMessage[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -259,39 +262,18 @@ export default function OmniPage() {
     });
   }, [files]);
 
-  const updateAssistantMessage = useCallback((assistantId: string, patch: Partial<ChatMessage>) => {
+  const updateAssistantMessage = useCallback((assistantId: string, patch: Partial<OmniChatMessage>) => {
     setMessages((prev) => prev.map((msg) => (msg.id === assistantId ? { ...msg, ...patch } : msg)));
   }, []);
 
-  const handleSendMessage = async (message: string, options: OmniTaskOptions) => {
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
+  // ──────────── 核心 SSE 分析流（节流优化版）────────────
+  async function runStream(
+    assistantId: string,
+    message: string,
+    options: OmniTaskOptions,
+    controller: AbortController,
+  ) {
     const taskFiles = Array.from(new Set(selectedFilenames)).filter(Boolean);
-    const requestId = `omni-${Date.now()}`;
-    const assistantId = `${requestId}-assistant`;
-    const userMessage: ChatMessage = {
-      id: `${requestId}-user`,
-      role: 'user',
-      type: 'text',
-      content: message,
-    };
-    const assistantMessage: ChatMessage = {
-      id: assistantId,
-      role: 'assistant',
-      type: 'text',
-      content: '正在准备分析任务...',
-      status: 'active',
-    };
-
-    setMessages((prev) => [...prev, userMessage, assistantMessage]);
-    setLoading(true);
-    setStreamingStatus('📖 正在理解数据...');
-    setStageStatuses({ understand: 'active', execute: 'idle', report: 'idle' });
-    setTechDetails({});
-    setShowTechDetails(false);
-    setExecutableCode('');
 
     try {
       const response = await fetch('/api/omni/analyze/stream', {
@@ -321,6 +303,77 @@ export default function OmniPage() {
       let buffer = '';
       let shouldStop = false;
 
+      // ── 节流：token 文本累积，每 80ms 批量 flush 一次 ──
+      let pendingContent = '';
+      let contentFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      const flushContent = () => {
+        if (contentFlushTimer) {
+          clearTimeout(contentFlushTimer);
+          contentFlushTimer = null;
+        }
+        if (pendingContent) {
+          const text = pendingContent;
+          pendingContent = '';
+          if (!fullContent || fullContent === '正在准备分析任务...') fullContent = '';
+          fullContent += text;
+          updateAssistantMessage(assistantId, { content: fullContent, status: 'active' });
+        }
+      };
+      const scheduleFlush = () => {
+        if (!contentFlushTimer) {
+          contentFlushTimer = setTimeout(flushContent, 80);
+        }
+      };
+
+      // ── 节流：status / stage 状态每 100ms 更新一次 ──
+      let pendingStatus: string | null = null;
+      let pendingStage: string | null = null;
+      let statusFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      const flushStatus = () => {
+        if (statusFlushTimer) {
+          clearTimeout(statusFlushTimer);
+          statusFlushTimer = null;
+        }
+        if (pendingStatus !== null) {
+          setStreamingStatus(pendingStatus);
+          pendingStatus = null;
+        }
+        if (pendingStage !== null) {
+          const stage = pendingStage as StageId;
+          setStageStatuses((prev) => ({ ...prev, [stage]: 'active' }));
+          pendingStage = null;
+        }
+      };
+      const scheduleStatusFlush = () => {
+        if (!statusFlushTimer) {
+          statusFlushTimer = setTimeout(flushStatus, 100);
+        }
+      };
+
+      // ── 节流：thought 每 150ms 批量追加 ──
+      let pendingThoughts: string[] = [];
+      let thoughtFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      const flushThoughts = () => {
+        if (thoughtFlushTimer) {
+          clearTimeout(thoughtFlushTimer);
+          thoughtFlushTimer = null;
+        }
+        if (pendingThoughts.length > 0) {
+          const batch = pendingThoughts;
+          pendingThoughts = [];
+          setReactThoughts((prev) => [...prev, ...batch]);
+          setTechDetails((prev) => ({
+            ...prev,
+            reactThoughts: [...(prev.reactThoughts || []), ...batch],
+          }));
+        }
+      };
+      const scheduleThoughtFlush = () => {
+        if (!thoughtFlushTimer) {
+          thoughtFlushTimer = setTimeout(flushThoughts, 150);
+        }
+      };
+
       while (!shouldStop) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -338,22 +391,32 @@ export default function OmniPage() {
             }
 
             if (data.type === 'status') {
-              setStreamingStatus(data.message || '');
-              if (data.stage) {
-                setStageStatuses((prev) => ({
-                  ...prev,
-                  [data.stage as StageId]: 'active',
-                }));
-              }
+              pendingStatus = data.message || '';
+              if (data.stage) pendingStage = data.stage;
+              scheduleStatusFlush();
+            }
+
+            if (data.type === 'react_thought' && data.thought) {
+              pendingThoughts.push(data.thought as string);
+              scheduleThoughtFlush();
+            }
+
+            if (data.type === 'react_trace' && data.trace) {
+              // trace 是低频事件，直接更新
+              setReactTrace(data.trace as import('@/components/omni/types').ReActTraceStep[]);
+              setTechDetails((prev) => ({
+                ...prev,
+                reactTrace: data.trace as import('@/components/omni/types').ReActTraceStep[],
+              }));
             }
 
             if (data.type === 'token' && data.text) {
-              if (!fullContent || fullContent === '正在准备分析任务...') fullContent = '';
-              fullContent += data.text;
-              updateAssistantMessage(assistantId, { content: fullContent, status: 'active' });
+              pendingContent += data.text;
+              scheduleFlush();
             }
 
             if (data.type === 'stage') {
+              // stage 完成/失败状态需要立即反映，不节流
               if (data.stage) {
                 const nextStatus: StageStatus = data.success === false ? 'error' : 'done';
                 setStageStatuses((prev) => ({
@@ -416,11 +479,21 @@ export default function OmniPage() {
 
             if (data.type === 'done') {
               shouldStop = true;
+              // 结束前 flush 所有 pending
+              flushContent();
+              flushStatus();
+              flushThoughts();
               updateAssistantMessage(assistantId, { status: 'done', artifacts: lastArtifacts });
+              if (typeof data.execution_time === 'number') {
+                setTechDetails((prev) => ({ ...prev, executionTime: data.execution_time }));
+              }
               break;
             }
 
             if (data.type === 'error') {
+              flushContent();
+              flushStatus();
+              flushThoughts();
               console.error('SSE error:', data.message);
               const errorText = `❌ ${data.message || '分析出错'}`;
               fullContent = fullContent ? `${fullContent}\n\n${errorText}` : errorText;
@@ -469,6 +542,127 @@ export default function OmniPage() {
       setLoading(false);
       abortControllerRef.current = null;
     }
+  }
+
+  const handleSendMessage = async (message: string, options: OmniTaskOptions) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const requestId = `omni-${Date.now()}`;
+    const assistantId = `${requestId}-assistant`;
+    const userMessage: OmniChatMessage = {
+      id: `${requestId}-user`,
+      role: 'user',
+      type: 'text',
+      content: message,
+    };
+    const assistantMessage: OmniChatMessage = {
+      id: assistantId,
+      role: 'assistant',
+      type: 'text',
+      content: '正在准备分析任务...',
+      status: 'active',
+    };
+
+    setMessages((prev) => [...prev, userMessage, assistantMessage]);
+    setLoading(true);
+    setStreamingStatus('📖 正在理解数据...');
+    setStageStatuses({ understand: 'active', execute: 'idle', report: 'idle' });
+    setTechDetails({});
+    setShowTechDetails(false);
+    setExecutableCode('');
+    setReactThoughts([]);
+    setReactTrace([]);
+    setShowReactTrace(false);
+
+    await runStream(assistantId, message, options, controller);
+  };
+
+  const handleEditMessage = async (messageId: string, newContent: string, options: OmniTaskOptions) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const msgIndex = messages.findIndex((m) => m.id === messageId);
+    if (msgIndex === -1) return;
+
+    const keep = messages.slice(0, msgIndex);
+    const editedMsg: OmniChatMessage = {
+      ...messages[msgIndex],
+      content: newContent,
+      edited: true,
+    };
+
+    const requestId = `omni-edit-${Date.now()}`;
+    const assistantId = `${requestId}-assistant`;
+    const assistantMessage: OmniChatMessage = {
+      id: assistantId,
+      role: 'assistant',
+      type: 'text',
+      content: '正在重新分析...',
+      status: 'active',
+    };
+
+    setMessages([...keep, editedMsg, assistantMessage]);
+    setLoading(true);
+    setStreamingStatus('📖 正在重新分析...');
+    setStageStatuses({ understand: 'active', execute: 'idle', report: 'idle' });
+    setTechDetails({});
+    setShowTechDetails(false);
+    setExecutableCode('');
+    setReactThoughts([]);
+    setReactTrace([]);
+    setShowReactTrace(false);
+
+    await runStream(assistantId, newContent, options, controller);
+  };
+
+  const handleRegenerate = async (anchorMessageId: string, options: OmniTaskOptions) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    // 找到锚定消息及其前面的 user 消息
+    const anchorIndex = messages.findIndex((m) => m.id === anchorMessageId);
+    if (anchorIndex === -1) return;
+
+    let userIndex = anchorIndex;
+    if (messages[anchorIndex].role === 'assistant') {
+      // 向前找最近的 user 消息
+      for (let i = anchorIndex - 1; i >= 0; i--) {
+        if (messages[i].role === 'user') {
+          userIndex = i;
+          break;
+        }
+      }
+    }
+
+    const userMsg = messages[userIndex];
+    const keep = messages.slice(0, userIndex + 1);
+
+    const requestId = `omni-regen-${Date.now()}`;
+    const assistantId = `${requestId}-assistant`;
+    const assistantMessage: OmniChatMessage = {
+      id: assistantId,
+      role: 'assistant',
+      type: 'text',
+      content: '正在重新生成...',
+      status: 'active',
+    };
+
+    setMessages([...keep, assistantMessage]);
+    setLoading(true);
+    setStreamingStatus('📖 正在重新生成...');
+    setStageStatuses({ understand: 'active', execute: 'idle', report: 'idle' });
+    setTechDetails({});
+    setShowTechDetails(false);
+    setExecutableCode('');
+    setReactThoughts([]);
+    setReactTrace([]);
+    setShowReactTrace(false);
+
+    await runStream(assistantId, userMsg.content, options, controller);
   };
 
   const handleCancel = () => {
@@ -735,6 +929,11 @@ export default function OmniPage() {
           onNewSession={handleNewWorkspaceSession}
           onOpenHistory={() => setHistoryOpen(true)}
           hasPetPermission={hasPermission}
+          reactThoughts={reactThoughts}
+          showReactTrace={showReactTrace}
+          onToggleReactTrace={() => setShowReactTrace((v) => !v)}
+          onEditMessage={handleEditMessage}
+          onRegenerate={handleRegenerate}
         />
       </div>
 
@@ -903,6 +1102,6 @@ export default function OmniPage() {
   );
 }
 
-function fullContentOrDefault(messages: ChatMessage[], assistantId: string, fallback: string) {
+function fullContentOrDefault(messages: OmniChatMessage[], assistantId: string, fallback: string) {
   return messages.find((msg) => msg.id === assistantId)?.content || fallback;
 }

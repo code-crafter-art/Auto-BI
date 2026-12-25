@@ -16,7 +16,7 @@ from config import settings
 logger = logging.getLogger(__name__)
 
 # OCR 模型配置
-OCR_MODEL_NAME = "deepseek-ai/DeepSeek-OCR"
+OCR_MODEL_NAME = "PaddlePaddle/PaddleOCR-VL-1.5"
 OCR_API_TIMEOUT = 120  # seconds
 
 # 支持的图片格式
@@ -24,18 +24,19 @@ SUPPORTED_IMAGE_FORMATS = {".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".tif"}
 
 
 class OCRService:
-    """DeepSeek-OCR 服务封装"""
+    """OCR 服务封装 — 独立配置，默认走硅基流动"""
 
     def __init__(self):
-        self.api_key = settings.LLM_API_KEY
-        self.base_url = settings.LLM_BASE_URL.rstrip("/")
+        # OCR 使用独立配置：优先 OCR_API_KEY/OCR_BASE_URL，回退到 LLM 配置
+        self.api_key = (settings.OCR_API_KEY or settings.LLM_API_KEY).strip()
+        self.base_url = (settings.OCR_BASE_URL or "https://api.siliconflow.cn/v1").rstrip("/")
         self.model = OCR_MODEL_NAME
         self._available = self._check_availability()
 
     def _check_availability(self) -> bool:
         """检查 OCR 服务是否可用"""
-        if not self.api_key or self.api_key in {"your_api_key_here", "your_llm_api_key_here"}:
-            logger.warning("⚠️ OCR 服务不可用: 未配置 LLM_API_KEY")
+        if not self.api_key or self.api_key in {"your_api_key_here", "your_llm_api_key_here", "sk-your-deepseek-api-key-here", ""}:
+            logger.warning("⚠️ OCR 服务不可用: 未配置 OCR_API_KEY 或 LLM_API_KEY")
             return False
         return True
 

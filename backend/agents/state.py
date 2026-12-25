@@ -31,6 +31,9 @@ class AgentState(TypedDict):
     charts: Optional[List[Dict[str, Any]]]
     insights: Optional[str]
 
+    # ReAct Agent 轨迹（调试 + 前端展示用）
+    react_trace: Optional[List[Dict[str, Any]]]
+
     # === 新增字段 ===
 
     # 多轮对话历史: [{"role": "user"/"assistant", "query": "...", "sql_query": "...", "insights": "...", "intent": "..."}]

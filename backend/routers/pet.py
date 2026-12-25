@@ -239,6 +239,19 @@ def get_my_pet(
     return get_pet_response(pet)
 
 
+@router.get("/admin/user/{user_id}", response_model=PetResponse)
+def get_user_pet_admin(
+    user_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """管理员查看指定用户的宠物详情"""
+    pet = pet_service.get_user_pet(db, user_id)
+    if not pet:
+        raise HTTPException(status_code=404, detail="该用户还没有宠物")
+    return get_pet_response(pet)
+
+
 @router.post("/adopt", response_model=PetResponse)
 def adopt_pet(
     req: PetCreateRequest,

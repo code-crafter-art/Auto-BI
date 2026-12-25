@@ -257,6 +257,11 @@ export function unlockAchievement(id: string): Achievement | null {
   return null;
 }
 
+/** 批量解锁成就，返回所有新解锁的成就 */
+export function unlockAchievements(ids: string[]): Achievement[] {
+  return ids.map(id => unlockAchievement(id)).filter((a): a is Achievement => a !== null);
+}
+
 export function getUnlockedCount(): number {
   return loadAchievements().filter(a => a.unlocked).length;
 }
@@ -264,17 +269,27 @@ export function getUnlockedCount(): number {
 // 查询次数统计
 const QUERY_COUNT_KEY = 'autobi_query_count';
 
-export function incrementQueryCount(): number {
-  if (typeof window === 'undefined') return 0;
+export function incrementQueryCount(): { count: number; unlocked: Achievement[] } {
+  if (typeof window === 'undefined') return { count: 0, unlocked: [] };
   const count = parseInt(localStorage.getItem(QUERY_COUNT_KEY) || '0', 10) + 1;
   localStorage.setItem(QUERY_COUNT_KEY, count.toString());
 
   // 检查成就
-  if (count === 1) unlockAchievement('first_query');
-  if (count === 10) unlockAchievement('sql_master');
-  if (count === 50) unlockAchievement('data_scientist');
+  const unlocked: Achievement[] = [];
+  if (count === 1) {
+    const a = unlockAchievement('first_query');
+    if (a) unlocked.push(a);
+  }
+  if (count === 10) {
+    const a = unlockAchievement('sql_master');
+    if (a) unlocked.push(a);
+  }
+  if (count === 50) {
+    const a = unlockAchievement('data_scientist');
+    if (a) unlocked.push(a);
+  }
 
-  return count;
+  return { count, unlocked };
 }
 
 export function getQueryCount(): number {
@@ -285,8 +300,8 @@ export function getQueryCount(): number {
 // 连续快速查询统计
 const LAST_QUERY_TIME_KEY = 'autobi_last_query_times';
 
-export function recordQueryTime(): number {
-  if (typeof window === 'undefined') return 0;
+export function recordQueryTime(): { recentCount: number; unlocked: Achievement[] } {
+  if (typeof window === 'undefined') return { recentCount: 0, unlocked: [] };
   const now = Date.now();
   const times = JSON.parse(localStorage.getItem(LAST_QUERY_TIME_KEY) || '[]');
   times.push(now);
@@ -294,17 +309,21 @@ export function recordQueryTime(): number {
   const recent = times.filter((t: number) => now - t < 300000);
   localStorage.setItem(LAST_QUERY_TIME_KEY, JSON.stringify(recent));
 
+  const unlocked: Achievement[] = [];
+
   // 检查30秒内3次查询的成就
   const last3 = recent.slice(-3);
   if (last3.length >= 3 && last3[last3.length - 1] - last3[0] <= 30000) {
-    unlockAchievement('speed_demon');
+    const a = unlockAchievement('speed_demon');
+    if (a) unlocked.push(a);
   }
 
   // 检查夜猫子
   const hour = new Date().getHours();
   if (hour >= 2 && hour <= 5) {
-    unlockAchievement('night_owl');
+    const a = unlockAchievement('night_owl');
+    if (a) unlocked.push(a);
   }
 
-  return recent.length;
+  return { recentCount: recent.length, unlocked };
 }

@@ -1,16 +1,20 @@
 "use client";
 
 import Image from "next/image";
-import React, { useState, useCallback, useEffect } from "react";
+import React, { useState, useCallback, useEffect, useRef } from "react";
 import MarkdownText from "@/components/chat/MarkdownText";
-import { Play, Code2, Copy, Check, StopCircle, Download, FileText, Sparkles, History, PlusCircle, Cat } from "lucide-react";
+import { Play, Code2, Copy, Check, StopCircle, Download, FileText, Sparkles, History, PlusCircle, Cat, Pencil, RotateCcw, X } from "lucide-react";
 import { omniDownloadGeneratedFile } from "@/lib/api/client";
-import type { ChatMessage, OmniArtifactRef, OmniMode, OmniOutputType, OmniTaskOptions, StageId, StageStatus } from "./types";
+import type { OmniChatMessage, OmniArtifactRef, OmniMode, OmniOutputType, OmniTaskOptions, StageId, StageStatus, ReActTraceStep } from "./types";
 
 // 🎉 彩蛋系统导入
 import AchievementPopup from "@/components/fun/AchievementPopup";
 import SecretResponse from "@/components/fun/SecretResponse";
 import { checkSecretCommand, unlockAchievement, incrementQueryCount, recordQueryTime, Achievement } from "@/lib/fun/easterEggs";
+
+// 🤖 多智能体系统
+import MultiAgentTimeline from "./MultiAgentTimeline";
+import { getAgentRole, actionToStage } from "./AgentRoles";
 
 interface PipelineStage {
   id: StageId;
@@ -29,6 +33,9 @@ interface TechDetails {
   code?: string;
   stdout?: string;
   stderr?: string;
+  reactThoughts?: string[];
+  reactTrace?: ReActTraceStep[];
+  executionTime?: number;
 }
 
 interface PipelinePanelProps {
@@ -38,7 +45,7 @@ interface PipelinePanelProps {
   loading: boolean;
   streamingStatus: string | null;
   stageStatuses: Record<StageId, StageStatus>;
-  messages: ChatMessage[];
+  messages: OmniChatMessage[];
   executableCode: string | null;
   techDetails?: TechDetails;
   showTechDetails?: boolean;
@@ -48,6 +55,11 @@ interface PipelinePanelProps {
   onNewSession?: () => void;
   onOpenHistory?: () => void;
   hasPetPermission?: boolean;
+  reactThoughts?: string[];
+  showReactTrace?: boolean;
+  onToggleReactTrace?: () => void;
+  onEditMessage?: (messageId: string, newContent: string, options: OmniTaskOptions) => void;
+  onRegenerate?: (anchorMessageId: string, options: OmniTaskOptions) => void;
 }
 
 async function downloadArtifact(filename: string) {
@@ -84,16 +96,27 @@ function ArtifactChips({ artifacts }: { artifacts?: OmniArtifactRef[] }) {
 }
 
 function ChartFigure({ image }: { image: { src: string; title: string; filename?: string } }) {
+  const [error, setError] = useState(false);
+
+  if (error) {
+    return (
+      <div className="my-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-center">
+        <p className="text-xs text-amber-700">⚠️ 图表加载失败</p>
+        <p className="mt-1 text-[10px] text-amber-600">{image.title}</p>
+      </div>
+    );
+  }
+
   return (
     <figure className="my-3 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-      <Image
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
         src={image.src}
         alt={image.title}
-        width={960}
-        height={540}
-        unoptimized
         className="h-auto max-w-full"
         style={{ maxHeight: "460px", objectFit: "contain" }}
+        loading="lazy"
+        onError={() => setError(true)}
       />
       <figcaption className="border-t border-slate-100 bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
         {image.title}
@@ -102,7 +125,7 @@ function ChartFigure({ image }: { image: { src: string; title: string; filename?
   );
 }
 
-function MessageWithCharts({ msg }: { msg: ChatMessage }) {
+function MessageWithCharts({ msg }: { msg: OmniChatMessage }) {
   const images = msg.type === "image" && msg.imageData
     ? [{ src: msg.imageData, title: msg.content || "分析图表" }]
     : msg.chartImages || [];
@@ -149,17 +172,51 @@ export default function PipelinePanel({
   onNewSession,
   onOpenHistory,
   hasPetPermission,
+  reactThoughts,
+  showReactTrace,
+  onToggleReactTrace,
+  onEditMessage,
+  onRegenerate,
 }: PipelinePanelProps) {
   const [query, setQuery] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
   const [selectedMode, setSelectedMode] = useState<OmniMode>("analysis");
   const [outputType, setOutputType] = useState<OmniOutputType>("auto");
   const [editedCode, setEditedCode] = useState("");
   const [copied, setCopied] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  // Close mode menu on outside click / Escape
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handleClick = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handleClick);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleClick);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [menuOpen]);
 
   // 🎉 彩蛋系统状态
   const [achievementPopup, setAchievementPopup] = useState<Achievement | null>(null);
   const [secretResponse, setSecretResponse] = useState<{ effect: string; message: string; emoji: string } | null>(null);
+
+  // Helper: show the first newly-unlocked achievement
+  const showFirstAchievement = useCallback((unlocked: Achievement[]) => {
+    if (unlocked.length > 0) {
+      setAchievementPopup(unlocked[0]);
+    }
+  }, []);
 
   // Update edited code whenever new executable code arrives
   React.useEffect(() => {
@@ -167,6 +224,28 @@ export default function PipelinePanel({
     const timer = window.setTimeout(() => setEditedCode(executableCode), 0);
     return () => window.clearTimeout(timer);
   }, [executableCode]);
+
+  const startEdit = (msg: OmniChatMessage) => {
+    setEditingId(msg.id);
+    setEditDraft(msg.content);
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+    setEditDraft("");
+  };
+
+  const confirmEdit = (msgId: string) => {
+    const trimmed = editDraft.trim();
+    if (!trimmed) return;
+    onEditMessage?.(msgId, trimmed, { mode: selectedMode, outputType });
+    setEditingId(null);
+    setEditDraft("");
+  };
+
+  const handleRegenerate = (msgId: string) => {
+    onRegenerate?.(msgId, { mode: selectedMode, outputType });
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -177,11 +256,19 @@ export default function PipelinePanel({
     if (secretCheck.found && secretCheck.result) {
       setSecretResponse(secretCheck.result);
 
-      // 解锁对应的成就
-      if (query.trim() === '/secret') unlockAchievement('curious_cat');
-      if (query.trim() === '/coffee') unlockAchievement('coffee_lover');
-      if (query.trim() === '/redpill') unlockAchievement('matrix_fan');
-      if (query.trim() === '/dance') unlockAchievement('party_animal');
+      // 解锁对应的成就并弹出提示
+      const command = query.trim().toLowerCase();
+      const achievementMap: Record<string, string> = {
+        '/secret': 'curious_cat',
+        '/coffee': 'coffee_lover',
+        '/redpill': 'matrix_fan',
+        '/dance': 'party_animal',
+      };
+      const achId = achievementMap[command];
+      if (achId) {
+        const unlocked = unlockAchievement(achId);
+        if (unlocked) setAchievementPopup(unlocked);
+      }
 
       setQuery("");
       return;
@@ -192,8 +279,9 @@ export default function PipelinePanel({
     onSendMessage(query.trim(), { mode: selectedMode, outputType: effectiveOutputType });
 
     // 🎉 记录查询次数并检查成就
-    incrementQueryCount();
-    recordQueryTime();
+    const { unlocked: countAchievements } = incrementQueryCount();
+    const { unlocked: timeAchievements } = recordQueryTime();
+    showFirstAchievement([...countAchievements, ...timeAchievements]);
 
     setQuery("");
   };
@@ -230,6 +318,15 @@ export default function PipelinePanel({
   }, [loading]);
 
   const getStageStatus = (id: StageId) => stageStatuses[id] || "idle";
+
+  // 🤖 当前活跃智能体（基于 ReAct trace 最后一个 action）
+  const currentAgent = React.useMemo(() => {
+    const trace = techDetails?.reactTrace;
+    if (!trace || trace.length === 0) return null;
+    const lastStep = trace[trace.length - 1];
+    return getAgentRole(lastStep.action);
+  }, [techDetails?.reactTrace]);
+
   const quickPrompts = selectedMode === "transform"
     ? ["清洗缺失值和重复行，并导出新的结果表", "按关键字段合并多个表，并生成汇总 CSV", "识别异常值，新增标记列并保存处理后的数据"]
     : ["检查缺失值、重复行和异常值", "分析销售额、利润率和趋势变化", "对比渠道、地区或品类表现", "生成一份经营分析摘要"];
@@ -297,6 +394,24 @@ export default function PipelinePanel({
                 )}%`,
               }}
             />
+          </div>
+        )}
+
+        {/* Active agent indicator */}
+        {loading && currentAgent && (
+          <div className="mb-2 flex items-center gap-2 rounded-xl border bg-white px-3 py-1.5 shadow-sm animate-fade-in-up">
+            <span className="text-base">{currentAgent.icon}</span>
+            <div className="min-w-0">
+              <span className="text-[10px] font-semibold text-slate-500">当前智能体</span>
+              <div className="flex items-center gap-1.5">
+                <span className={`text-xs font-bold ${currentAgent.color}`}>{currentAgent.name}</span>
+                <span className="text-[10px] text-slate-400">{currentAgent.description}</span>
+              </div>
+            </div>
+            <span className="ml-auto relative flex h-2 w-2">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#7c3aed] opacity-75" />
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-[#7c3aed]" />
+            </span>
           </div>
         )}
 
@@ -422,7 +537,35 @@ export default function PipelinePanel({
                 </div>
               )}
 
-              <div className="mt-5 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+              {/* 🤖 Multi-Agent intro */}
+              <div className="mt-5 rounded-2xl border border-[#e2e6ed] bg-[#f8fafc] p-3 text-left sm:p-4">
+                <p className="text-[11px] font-semibold text-[#1e2330] flex items-center gap-1.5 mb-2">
+                  <span>🤖</span>
+                  多智能体协作系统
+                </p>
+                <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-4 sm:gap-2">
+                  {[
+                    { icon: "📋", name: "规划师", desc: "拆解任务" },
+                    { icon: "🔍", name: "研究员", desc: "搜索数据" },
+                    { icon: "💻", name: "工程师", desc: "生成代码" },
+                    { icon: "✅", name: "审查员", desc: "代码审查" },
+                    { icon: "⚡", name: "执行引擎", desc: "运行分析" },
+                    { icon: "📊", name: "分析师", desc: "提取洞察" },
+                    { icon: "📝", name: "撰写员", desc: "生成报告" },
+                  ].map((agent) => (
+                    <div
+                      key={agent.name}
+                      className="flex flex-col items-center gap-1 rounded-xl border border-[#e2e6ed] bg-white px-1.5 py-2 text-center shadow-sm"
+                    >
+                      <span className="text-base">{agent.icon}</span>
+                      <span className="text-[10px] font-bold text-[#1e2330]">{agent.name}</span>
+                      <span className="text-[9px] text-[#919bac]">{agent.desc}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="mt-4 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
                 {quickPrompts.map((prompt) => (
                   <button
                     key={prompt}
@@ -442,25 +585,155 @@ export default function PipelinePanel({
           </div>
         )}
 
-        {messages.map((msg) => (
-          <div key={msg.id} className="animate-fade-in-up">
-            <div
-              className={`p-3 rounded-xl text-sm leading-relaxed ${
-                msg.role === "user"
-                  ? "bg-[#f7f4ff] text-slate-800 border border-[#d8cafe] sm:ml-12 shadow-sm"
-                  : msg.type === "error"
-                  ? "bg-red-50 text-red-700 border border-red-200 sm:mr-12"
-                  : "bg-white text-slate-700 border border-slate-200 sm:mr-12 shadow-sm"
-              }`}
-            >
-              <MessageWithCharts msg={msg} />
-              {msg.role === "assistant" && <ArtifactChips artifacts={msg.artifacts} />}
+        {messages.map((msg, msgIndex) => {
+          const isEditing = editingId === msg.id;
+          const isUser = msg.role === "user";
+          const isAssistant = msg.role === "assistant";
+          const isError = msg.type === "error";
+          // 能否操作：非加载中、非编辑中、有回调
+          const canEdit = !loading && isUser && onEditMessage != null;
+          const canRegen = !loading && onRegenerate != null && (
+            isUser || (isAssistant && msgIndex > 0 && messages[msgIndex - 1]?.role === "user")
+          );
+          return (
+            <div key={msg.id} className="animate-fade-in-up group/message relative">
+              {/* Message bubble */}
+              <div
+                className={`p-3 rounded-xl text-sm leading-relaxed ${
+                  isUser
+                    ? "bg-[#f7f4ff] text-slate-800 border border-[#d8cafe] sm:ml-12 shadow-sm"
+                    : isError
+                    ? "bg-red-50 text-red-700 border border-red-200 sm:mr-12"
+                    : "bg-white text-slate-700 border border-slate-200 sm:mr-12 shadow-sm"
+                }`}
+              >
+                {isEditing ? (
+                  <div className="space-y-2">
+                    <textarea
+                      value={editDraft}
+                      onChange={(e) => setEditDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                          e.preventDefault();
+                          confirmEdit(msg.id);
+                        }
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          cancelEdit();
+                        }
+                      }}
+                      rows={3}
+                      className="w-full resize-y rounded-lg border border-[#d8cafe] bg-white p-2.5 text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#7c3aed]/20"
+                      autoFocus
+                    />
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => confirmEdit(msg.id)}
+                        disabled={!editDraft.trim()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#7c3aed] px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#6d28d9] disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        保存并重新分析
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cancelEdit}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50"
+                      >
+                        <X size={12} />
+                        取消
+                      </button>
+                      <span className="text-[10px] text-slate-400">Ctrl+Enter 保存 · Esc 取消</span>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <MessageWithCharts msg={msg} />
+                    {isAssistant && <ArtifactChips artifacts={msg.artifacts} />}
+                    {msg.edited && (
+                      <span className="mt-1.5 inline-block text-[10px] text-slate-400 italic">
+                        已编辑
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* Action buttons — hover to reveal */}
+              {!isEditing && (canEdit || canRegen) && (
+                <div
+                  className={`mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover/message:opacity-100 ${
+                    isUser ? "justify-start sm:ml-12" : "justify-end sm:mr-12"
+                  }`}
+                >
+                  {canEdit && (
+                    <button
+                      type="button"
+                      onClick={() => startEdit(msg)}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600"
+                      title="编辑消息"
+                    >
+                      <Pencil size={12} />
+                      编辑
+                    </button>
+                  )}
+                  {canRegen && (
+                    <button
+                      type="button"
+                      onClick={() => handleRegenerate(msg.id)}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600"
+                      title="重新生成"
+                    >
+                      <RotateCcw size={12} />
+                      重新生成
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
-          </div>
-        ))}
+          );
+        })}
 
         <div ref={chatEndRef} />
       </div>
+
+      {/* 🤖 Multi-Agent ReAct Timeline — 多智能体协作过程 */}
+      {(reactThoughts && reactThoughts.length > 0) && (
+        <div className="border-t border-[#d8cafe] bg-[#f7f4ff]">
+          <button
+            onClick={onToggleReactTrace}
+            className="w-full flex items-center justify-between px-4 py-2 text-xs text-[#6d28d9] hover:text-[#7c3aed] hover:bg-[#ede9fe]/40 transition-colors"
+          >
+            <span className="flex items-center gap-1.5">
+              <Sparkles size={12} />
+              🤖 多智能体协作过程
+              {techDetails?.reactTrace && techDetails.reactTrace.length > 0 && (
+                <span className="rounded-full bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#6d28d9] border border-[#d8cafe]">
+                  {techDetails.reactTrace.length} 轮
+                </span>
+              )}
+            </span>
+            <svg
+              className={`w-3 h-3 transition-transform ${showReactTrace ? "rotate-180" : ""}`}
+              fill="none" viewBox="0 0 24 24" stroke="currentColor"
+            >
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+            </svg>
+          </button>
+
+          {showReactTrace && (
+            <div className="max-h-[420px] overflow-y-auto border-t border-[#d8cafe]/50">
+              <div className="px-4 py-3">
+                <MultiAgentTimeline
+                  trace={techDetails?.reactTrace || []}
+                  thoughts={reactThoughts}
+                  executionTime={techDetails?.executionTime}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Technical Details — collapsible panel (hidden by default) */}
       {(techDetails?.analysis || techDetails?.code || techDetails?.stdout || techDetails?.stderr) && (
@@ -598,7 +871,7 @@ export default function PipelinePanel({
                   <option value="table">表格</option>
                   <option value="file">文件</option>
                 </select>
-                <div className="relative shrink-0">
+                <div className="relative shrink-0" ref={menuRef}>
                   <button
                     type="button"
                     onClick={() => setMenuOpen(!menuOpen)}

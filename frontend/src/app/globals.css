@@ -1,28 +1,46 @@
-﻿@import "tailwindcss";
+@import "tailwindcss";
 
-/* ===== Design System: Rationalist Architecture ===== */
+/* ===== Design System: Professional BI (Ink Blue + Neutral Slate) ===== */
+/* 语义 token：供新代码用 bg-brand / text-ink / border-edge 等 utility。 */
+/* 样板文件同时直接使用 Tailwind 原生 blue/slate 色阶（值与下方一致）。 */
+@theme {
+  --color-brand: #2563eb;        /* blue-600 主色 */
+  --color-brand-strong: #1d4ed8; /* blue-700 hover/深色 */
+  --color-brand-soft: #eff6ff;   /* blue-50 浅底 */
+  --color-brand-weak: #60a5fa;   /* blue-400 弱强调 */
+  --color-canvas: #f8fafc;       /* slate-50 画布 */
+  --color-surface: #ffffff;      /* 卡片表面 */
+  --color-edge: #e2e8f0;         /* slate-200 边框 */
+  --color-edge-soft: #f1f5f9;    /* slate-100 浅边框 */
+  --color-ink: #0f172a;          /* slate-900 正文 */
+  --color-ink-secondary: #64748b;/* slate-500 次要 */
+  --color-ink-muted: #94a3b8;    /* slate-400 弱文字 */
+  --color-positive: #16a34a;     /* green-600 成功态 */
+}
+
 :root {
-  --frost-light: #f1f3f6;
-  --frost-mid: #e8ecf1;
-  --ice-light: #eef3fa;
-  --ice-mid: #e3ecf7;
-  --purple-electric: #7c3aed;
-  --purple-glow: #a78bfa;
-  --purple-subtle: #ede9fe;
+  /* 兼容旧引用：值同步为墨蓝/中性灰 */
+  --frost-light: #f8fafc;
+  --frost-mid: #eef2f7;
+  --ice-light: #eff6ff;
+  --ice-mid: #dbeafe;
+  --brand-electric: #2563eb;
+  --brand-glow: #60a5fa;
+  --brand-subtle: #eff6ff;
   --surface-white: #ffffff;
-  --border-subtle: #e2e6ed;
-  --border-light: #eef0f4;
-  --text-primary: #1e2330;
-  --text-secondary: #5b6478;
-  --text-muted: #919bac;
-  --shadow-sm: 0 1px 2px rgba(0,0,0,0.04);
-  --shadow-md: 0 2px 8px rgba(0,0,0,0.05);
+  --border-subtle: #e2e8f0;
+  --border-light: #f1f5f9;
+  --text-primary: #0f172a;
+  --text-secondary: #64748b;
+  --text-muted: #94a3b8;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 /* ===== Smooth Scrollbar ===== */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -36,10 +54,12 @@
 }
 
 /* ===== Animations ===== */
+/* 注意：装饰性动画（pulse-dot/border-glow/progress/rotate-dash）保留定义，
+   以免破坏未改造页面；样板页面不再使用它们。 */
 @keyframes fade-in-up {
   from {
     opacity: 0;
-    transform: translateY(12px);
+    transform: translateY(8px);
   }
   to {
     opacity: 1;
@@ -59,8 +79,8 @@
   100% { background-position: 200% 0; }
 }
 @keyframes border-glow {
-  0%, 100% { border-color: rgba(59, 130, 246, 0.3); }
-  50% { border-color: rgba(59, 130, 246, 0.6); }
+  0%, 100% { border-color: rgba(37, 99, 235, 0.3); }
+  50% { border-color: rgba(37, 99, 235, 0.6); }
 }
 @keyframes progress {
   0% { transform: translateX(-100%); }
@@ -73,10 +93,10 @@
 }
 
 .animate-fade-in-up {
-  animation: fade-in-up 0.4s ease-out forwards;
+  animation: fade-in-up 0.25s ease-out forwards;
 }
 .animate-fade-in {
-  animation: fade-in 0.3s ease-out forwards;
+  animation: fade-in 0.2s ease-out forwards;
 }
 .animate-pulse-dot {
   animation: pulse-dot 1.5s ease-in-out infinite;
@@ -121,7 +141,7 @@
   }
 }
 
-/* ===== Glass morphism utility ===== */
+/* ===== Glass morphism utility（保留，未改造页面可能使用） ===== */
 .glass {
   background: rgba(255, 255, 255, 0.7);
   backdrop-filter: blur(12px);
@@ -182,13 +202,13 @@
 .resize-handle:hover,
 .resize-handle:focus-visible,
 .resize-handle.dragging {
-  background: rgba(124, 58, 237, 0.08);
+  background: rgba(37, 99, 235, 0.08);
   outline: none;
 }
 .resize-handle:hover::after,
 .resize-handle:focus-visible::after,
 .resize-handle.dragging::after {
-  background: #7c3aed;
+  background: #2563eb;
   height: 48px;
   width: 3px;
 }

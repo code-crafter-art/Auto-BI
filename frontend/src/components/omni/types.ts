@@ -15,11 +15,42 @@ export interface OmniArtifactRef {
   kind?: "image" | "table" | "file" | "other";
 }
 
+export type AgentAction =
+  | "plan"
+  | "search_web"
+  | "generate_code"
+  | "review_code"
+  | "execute_code"
+  | "analyze"
+  | "finish"
+  | "unknown";
+
+export interface ReActTraceStep {
+  iteration: number;
+  thought: string;
+  action: string;
+  action_input?: string;
+  observation?: Record<string, unknown>;
+}
+
+export interface AgentRole {
+  id: AgentAction;
+  name: string;
+  icon: string;
+  color: string;
+  bgColor: string;
+  borderColor: string;
+  description: string;
+}
+
 export interface TechDetails {
   analysis?: string;
   code?: string;
   stdout?: string;
   stderr?: string;
+  reactThoughts?: string[];
+  reactTrace?: ReActTraceStep[];
+  executionTime?: number;
 }
 
 export interface ChatImageRef {
@@ -28,7 +59,8 @@ export interface ChatImageRef {
   filename?: string;
 }
 
-export interface ChatMessage {
+/** OmniWorkspace 消息（区别于 lib/api/types.ts 中的旧版 ChatMessage） */
+export interface OmniChatMessage {
   id: string;
   role: "user" | "assistant";
   type: "text" | "image" | "error";
@@ -40,6 +72,7 @@ export interface ChatMessage {
   artifacts?: OmniArtifactRef[];
   techDetails?: TechDetails;
   sessionId?: string | null;
+  edited?: boolean;
 }
 
 export interface OmniFile {

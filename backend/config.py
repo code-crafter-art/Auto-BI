@@ -24,8 +24,12 @@ class Settings(BaseSettings):
 
     # 大模型配置
     LLM_API_KEY: str = "your_llm_api_key_here"
-    LLM_BASE_URL: str = "https://api.siliconflow.cn/v1"
-    LLM_MODEL_NAME: str = "Pro/MiniMaxAI/MiniMax-M2.5"
+    LLM_BASE_URL: str = "https://api.deepseek.com"
+    LLM_MODEL_NAME: str = "deepseek-v4-flash"
+
+    # OCR 配置（独立，保持硅基流动；DeepSeek 官方无 OCR 模型）
+    OCR_API_KEY: str = ""
+    OCR_BASE_URL: str = "https://api.siliconflow.cn/v1"
 
     @property
     def database_url(self) -> str:
